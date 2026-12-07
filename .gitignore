@@ -30,3 +30,6 @@ outputs/
 # Regenerable figures from `python -m tests.test_ik --plots`. docs/media/ proper
 # is curated for README/DEVLOG; this subdir is re-emittable output.
 docs/media/tests/
+
+# Dated pre-edit backups made by agents (file.bak-YYYY-MM-DD)
+*.bak-*
