@@ -1,0 +1,30 @@
+{
+  "contact_joints_deg": [
+    -10.51,
+    28.09,
+    2.55,
+    74.03,
+    1.36
+  ],
+  "direction": [
+    0.0,
+    0.0,
+    -1.0
+  ],
+  "approach_dist_m": 0.04,
+  "cart_speed_mps": 0.03,
+  "hold_s": 1.0,
+  "current_limit_mA": 1200,
+  "temp_limit_c": 55,
+  "ramp_to_park_on_success": true,
+  "theta_pref_deg": [
+    -10.51,
+    28.09,
+    2.55,
+    74.03,
+    0.0
+  ],
+  "park_check_deg": 15.0,
+  "start_tol_deg": 10.0,
+  "lock_orientation": true
+}
