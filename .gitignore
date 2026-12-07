@@ -33,3 +33,6 @@ docs/media/tests/
 
 # Dated pre-edit backups made by agents (file.bak-YYYY-MM-DD)
 *.bak-*
+
+# Agent context file (local, like CLAUDE.md)
+GEMINI.md
