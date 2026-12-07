@@ -1,6 +1,9 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from lerobot.teleoperators.config import TeleoperatorConfig
+
+from bridge.bridge import (VEL_KP, VEL_K0, VEL_NULL_CAP_DPS, VEL_MAX_DPS,
+                           VEL_ACCEL_RAMP_S)
 
 
 @TeleoperatorConfig.register_subclass("markerless")
@@ -40,3 +43,20 @@ class MarkerlessTeleopConfig(TeleoperatorConfig):
     dt_max_factor: float = 3.0
     # Seconds between throttled rate/dt log lines; 0 disables the telemetry.
     log_every_s: float = 2.0
+
+    # --- control law (PLAN T3, A/B flag) -----------------------------------
+    # "position": the pre-T3 path, iterate-to-convergence IK on each NEW frame
+    #             (hold, hold, step). Kept as the instant rollback and the T6
+    #             "before" arm of the matched pair.
+    # "velocity": one damped J+ step per tick toward the latest target,
+    #             integrated against the measured dt (RobotArm.velocity_step).
+    # Select from the CLI with --teleop.control_law=velocity.
+    control_law: str = "position"
+    # Velocity-law parameters. Defaults live in bridge/bridge.py (VEL_*), and
+    # all of them are PROVISIONAL (see the notes there). Units as named: gains in
+    # 1/s, speeds in deg/s (lerobot's unit; converted to rad/s at the call).
+    vel_kp: float = VEL_KP
+    vel_k0: float = VEL_K0
+    vel_null_cap_dps: float = VEL_NULL_CAP_DPS
+    vel_max_dps: list[float] = field(default_factory=lambda: list(VEL_MAX_DPS))
+    vel_accel_ramp_s: float = VEL_ACCEL_RAMP_S

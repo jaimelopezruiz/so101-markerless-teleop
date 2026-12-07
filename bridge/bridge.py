@@ -1,11 +1,12 @@
 """
 Bridge layer: converts MediaPipe landmarks into IK targets for the SO-101.
 """
+import math
 import time
 
 import numpy as np
 
-from kinematics.ik import IKinBodyDLS
+from kinematics.ik import IKinBodyDLS, dls_operator
 from kinematics.core import Adjoint, TransInv, FKinBody
 from urdf.parser import findMnS
 
@@ -66,6 +67,90 @@ RADIUS_BREAK_FRAC = 0.30   # output fraction reached at that breakpoint
 # without disturbing position tracking. 0 disables it.
 NULLSPACE_GAIN = 0.3
 
+# --- velocity-level control (PLAN T3, V4) ----------------------------------
+# The velocity path (RobotArm.velocity_step) takes one damped J+ step per control
+# tick as a velocity command and integrates it against the MEASURED dt. Gains
+# are rates in 1/s, not per-iteration fractions: NULLSPACE_GAIN above is 30% of
+# the error per DLS iteration and means nothing per second (PLAN, "Gains become
+# rates").
+# PROVISIONAL numbers, all of them: each sits inside the range PLAN gives, none
+# is tuned on hardware. Every one is overridable from MarkerlessTeleopConfig
+# (so from the lerobot-record CLI, e.g. --teleop.vel_kp=12).
+VEL_KP = 10.0               # 1/s, task-space tracking gain (PLAN: 8-15)
+VEL_K0 = 3.0                # 1/s, null-space posture gain (PLAN: 2-5)
+VEL_NULL_CAP_DPS = 12.0     # deg/s, 2-norm budget of the null term (PLAN: 10-15)
+# Per-joint velocity caps, deg/s. lift/elbow/wrist_flex: V3 change-to-change p95
+# x 1.2 on markerless_c6 (experiments/c6_velocity_caps.py). Which V3 estimator
+# feeds these is an OPEN decision. pan and wrist_roll have no motion in c6, so
+# no data-derived cap exists: 30 is a placeholder that only has to exceed the
+# null budget. Each cap must exceed VEL_NULL_CAP_DPS (the task term gets the rest).
+VEL_MAX_DPS = (30.0, 84.3, 43.4, 63.6, 30.0)
+VEL_ACCEL_RAMP_S = 0.12     # s; a_max = v_max / ramp (PLAN: 0.1-0.15)
+# Constraints to respect when retuning (G4 review). velocity_step integrates one
+# explicit-Euler step per tick, and a tick may be as long as dt_max (dt_max_factor
+# / nominal_fps, 100 ms at the defaults) before it is skipped. So the worst single
+# step is v_max * dt_max (84.3 deg/s -> 8.4 deg, under the max_relative_target=10
+# backstop; 100 deg/s or more would not be), and the task loop needs kp * dt_max < 2
+# to stay stable (kp=10 -> 1.0, kp=15 -> 1.5, kp>=20 unstable at a 100 ms tick).
+# These are NOT enforced: where to draw the line is Jaime's call.
+DLS_LAMBDA = 0.01           # damping for the velocity path; same as IKinBodyDLS's default,
+                            # and the lambda the PLAN leakage numbers were computed at
+
+
+def _scale_to_box(v: np.ndarray, bound: np.ndarray) -> float:
+    """Largest s in [0, 1] with |s*v_i| <= bound_i for every joint. Applied as
+    ONE scalar, so the direction of v is kept (PLAN limiter geometry: uniform
+    scaling everywhere, never per-joint clipping)."""
+    a = np.abs(v)
+    over = a > bound
+    if not np.any(over):
+        return 1.0
+    return float(np.min(bound[over] / a[over]))
+
+
+def _scale_to_norm(v: np.ndarray, cap: float) -> float:
+    """Largest s in [0, 1] with ||s*v||_2 <= cap. The 2-norm is the quantity the
+    PLAN leakage bound is written in, (lambda/2)*||qdot_null||, and it also keeps
+    every component <= cap, which the reserved-budget split relies on."""
+    n = float(np.linalg.norm(v))
+    return 1.0 if n <= cap else cap / n
+
+def validate_velocity_params(*, kp, k0, v_max, null_cap, accel_ramp_s, dt_max,
+                             lam=DLS_LAMBDA, n_joints=None) -> np.ndarray:
+    """Raises ValueError on any velocity-law parameter that would make
+    velocity_step silently misbehave, and returns v_max as a float array.
+    A negative bound flips the sign of a limiter's scale (accel_ramp_s < 0 gave a
+    -36x velocity in the G4 review), zero accel_ramp_s divides by zero, and NaN
+    passes every comparison. Units as velocity_step: kp, k0 in 1/s; v_max,
+    null_cap in rad/s; accel_ramp_s, dt_max in s. Gains and null_cap may be 0
+    (kp=0 is the open-loop test); the time constants and lam must be > 0."""
+    def num(name, val, strict):
+        try:
+            f = float(val)
+        except (TypeError, ValueError):
+            raise ValueError(f"{name} must be a number, got {val!r}") from None
+        if not math.isfinite(f) or f < 0.0 or (strict and f == 0.0):
+            raise ValueError(f"{name} must be finite and {'> 0' if strict else '>= 0'}, got {val!r}")
+    num("kp", kp, False)
+    num("k0", k0, False)
+    num("null_cap", null_cap, False)
+    num("accel_ramp_s", accel_ramp_s, True)
+    num("dt_max", dt_max, True)
+    num("lam", lam, True)
+    try:
+        v = np.asarray(v_max, dtype=float)
+    except (TypeError, ValueError):
+        raise ValueError(f"v_max must be a list of numbers, got {v_max!r}") from None
+    if v.ndim != 1 or (n_joints is not None and v.shape[0] != n_joints):
+        raise ValueError(f"v_max must have one entry per joint ({n_joints}), got shape {v.shape}")
+    if not np.all(np.isfinite(v)):
+        raise ValueError(f"v_max must be finite, got {v.tolist()}")
+    if np.any(v - float(null_cap) <= 0.0):
+        raise ValueError(f"every v_max must exceed null_cap ({float(null_cap):.3f} rad/s); "
+                         f"got {np.round(v, 3).tolist()}")
+    return v
+
+
 class RobotArm:
 
     def __init__(self, M, Blist, limits, *, theta_park, theta_neutral, min_cutoff=1.0, beta=1.5, d_cutoff=1.0):
@@ -78,7 +163,14 @@ class RobotArm:
         self.T_rest = T_rest_full[:3, 3]
         self.R_fixed = T_rest_full[:3, :3]
         self.theta_prev = theta_park.copy()      # IK warm-start / hold-last seed (physical start pose)
+        self._theta_park = theta_park.copy()     # kept for reset_to_park() (reconnect)
         self.theta_pref = theta_neutral.copy()   # fixed preferred posture for null-space biasing
+        # Velocity path state (velocity_step). theta_prev doubles as its
+        # integrator state, so to_action(theta_prev) stays the one source of the
+        # commanded pose on both paths. qdot_prev is last tick's joint velocity
+        # (rad/s), the reference the acceleration limiter blends from.
+        self.qdot_prev = np.zeros_like(theta_park, dtype=float)
+        self.vel_diag = {}                    # last velocity_step's limiter scales etc. (telemetry/tests)
         self.arm_length = None                # set by calibrate(); gates teleop until then
         self._calib_buf = []                  # arm-length samples accumulated during calibration
         # Fallback EE direction when the hand is near the shoulder: unit vector
@@ -87,6 +179,7 @@ class RobotArm:
         p = FKinBody(M, Blist, theta_park)[:3, 3]
         d = np.array([p[0], p[2]]) - WS_CENTER
         self.prev_dir = d / np.linalg.norm(d)
+        self._prev_dir_park = self.prev_dir.copy()   # kept for reset_to_park()
         # PARK's (x, z) in task space -- the ready-pose gate's reference point
         # (C4): teleop arms only once the live mapped target is back near here.
         self.park_xz = np.array([p[0], p[2]])
@@ -98,6 +191,17 @@ class RobotArm:
         self.prev_raw = None
         self.dx_filtered = None
         self.prev_time = None
+
+    def reset_to_park(self) -> None:
+        """Back to the constructor's pose state: theta_prev and prev_dir at PARK,
+        velocity state at rest, last velocity diagnostics cleared. Called by
+        MarkerlessTeleop.configure() so a reconnect starts parked, as its gate
+        comment promises. Does not touch calibration or the one-euro filter. On a
+        fresh arm this changes nothing (the position path is bit-identical)."""
+        self.theta_prev = self._theta_park.copy()
+        self.prev_dir = self._prev_dir_park.copy()
+        self.qdot_prev[:] = 0.0
+        self.vel_diag = {}
 
     @staticmethod
     def _ema_alpha(cutoff: float, dt: float) -> float:
@@ -212,6 +316,105 @@ class RobotArm:
         tests) that don't need C4's per-tick ready-pose gate."""
         x, z = self.map_target(shoulder, wrist)
         return self.solve(x, z)
+
+    def velocity_step(self, x: float, z: float, dt, *, dt_max: float,
+                      kp: float, k0: float, v_max, null_cap: float, accel_ramp_s: float,
+                      lam: float = DLS_LAMBDA) -> np.ndarray:
+        """One control tick of velocity-level IK toward the task target (x, z).
+
+        Called EVERY tick, fresh frame or not: integrating toward the latest
+        target is what turns hold, hold, step into a continuous command. Units:
+        kp, k0 in 1/s; v_max (per joint) and null_cap in rad/s; dt, dt_max and
+        accel_ramp_s in s. Returns the new commanded pose, also stored in
+        theta_prev.
+
+        Law (PLAN T3):
+            task:  qdot_t = J+ . R^T . kp (p_des - p)      position-only rows
+            null:  qdot_n = N . k0 (theta_pref - theta)
+        J+ and N come from kinematics.ik.dls_operator at the current command.
+        The body Jacobian's linear rows give EE velocity in the body frame, so
+        the space-frame error is rotated by R^T before the J+ step.
+
+        Limiters (PLAN limiter geometry, all uniform scales):
+            (1) qdot_t scaled into the per-joint budget v_max - null_cap
+            (2) qdot_n scaled to ||qdot_n||_2 <= null_cap
+            (3) scaled separately, then summed: |sum_i| <= v_max_i by construction
+            (4) acceleration: qdot = qdot_prev + s.(qdot_cmd - qdot_prev), one s
+                with |s.dq_i| <= a_max_i.dt, a_max = v_max / accel_ramp_s. A
+                convex blend of two vectors inside the v_max box stays inside it.
+
+        dt is the measured control period. None (first tick), non-positive, or
+        above dt_max (a stall) is a discontinuity, not a control interval: no
+        integration this tick (PLAN T2 decision), see _on_dt_discontinuity.
+        """
+        v_max = validate_velocity_params(kp=kp, k0=k0, v_max=v_max, null_cap=null_cap,
+                                         accel_ramp_s=accel_ramp_s, dt_max=dt_max, lam=lam,
+                                         n_joints=len(self.theta_prev))
+        budget_task = v_max - null_cap
+        # A non-finite dt (NaN passes every ordering comparison) is a discontinuity
+        # too: no integration, qdot_prev reset, and never a NaN into theta_prev.
+        if dt is None or not math.isfinite(dt) or dt <= 0.0 or dt > dt_max:
+            self._on_dt_discontinuity(dt)
+            self.vel_diag = {"skipped": True, "dt": dt}
+            return self.theta_prev
+
+        theta = self.theta_prev
+        T_sb = FKinBody(self.M, self.Blist, theta)
+        p_des = np.array([x, self.T_rest[1], z])
+        e_p = p_des - T_sb[:3, 3]                       # space-frame position error (m)
+        J_pinv, N = dls_operator(self.Blist, theta, position_only=True, lam=lam)
+
+        qd_task = J_pinv @ (T_sb[:3, :3].T @ (kp * e_p))
+        qd_null = N @ (k0 * (self.theta_pref - theta))
+        s_task = _scale_to_box(qd_task, budget_task)     # (1)
+        s_null = _scale_to_norm(qd_null, null_cap)       # (2)
+        qd_cmd = s_task * qd_task + s_null * qd_null     # (3)
+
+        dq = qd_cmd - self.qdot_prev                     # (4)
+        s_acc = _scale_to_box(dq, (v_max / accel_ramp_s) * dt)
+        qd = self.qdot_prev + s_acc * dq
+
+        if not np.all(np.isfinite(qd)):                 # NaN/Inf guard: hold, as IKinBodyDLS does
+            self.qdot_prev = np.zeros_like(self.qdot_prev)
+            self.vel_diag = {"skipped": True, "dt": dt, "nonfinite": True}
+            return self.theta_prev
+
+        qd_unclipped = qd
+        theta_next, qd = self._apply_joint_limits(theta, theta + qd * dt, qd, dt)
+        if not (np.all(np.isfinite(theta_next)) and np.all(np.isfinite(qd))):
+            self.qdot_prev = np.zeros_like(self.qdot_prev)      # last line of defence, as above
+            self.vel_diag = {"skipped": True, "dt": dt, "nonfinite": True}
+            return self.theta_prev
+        self.theta_prev = theta_next
+        self.qdot_prev = qd
+        self.vel_diag = {"skipped": False, "dt": dt, "s_task": s_task, "s_null": s_null,
+                         "s_acc": s_acc, "err_m": float(np.linalg.norm(e_p)),
+                         "clipped": qd is not qd_unclipped,
+                         "qd_task": s_task * qd_task, "qd_null": s_null * qd_null}
+        return theta_next
+
+    def _on_dt_discontinuity(self, dt) -> None:
+        """Seam: what a skipped tick (dt None / non-positive / > dt_max) does to
+        the velocity state. The skip itself is decided (PLAN T2); what happens to
+        qdot_prev is NOT (open decision, see the V3/V4 agent report).
+        PROVISIONAL: zero it, so the first tick after a stall re-ramps from rest
+        under the acceleration cap (the servo has stopped by then anyway). The
+        alternative is to keep it and resume at the pre-stall velocity."""
+        self.qdot_prev = np.zeros_like(self.qdot_prev)
+
+    def _apply_joint_limits(self, theta, theta_next, qd, dt):
+        """Seam: joint POSITION limits on the integrated command. PLAN T3 does not
+        settle how the velocity path treats them (open decision, see the V3/V4
+        agent report). PROVISIONAL: the position path's rule, clip to the URDF
+        limits (IKinBodyDLS clamps every iterate), with qdot_prev set to the
+        velocity actually realised, so the accel limiter does not keep pushing
+        into a stop. Note a clip is per-joint, i.e. exactly the non-uniform
+        operation the limiter geometry rules out for velocities; it only acts at
+        a limit. Returns (theta_next, qd)."""
+        clipped = np.clip(theta_next, self.limits[:, 0], self.limits[:, 1])
+        if np.array_equal(clipped, theta_next):
+            return theta_next, qd
+        return clipped, (clipped - theta) / dt
 
     @staticmethod
     def to_action(theta_urdf: np.ndarray) -> dict[str, float]:

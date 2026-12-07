@@ -9,7 +9,9 @@ C4's acceptance is checked against:
 
 Needs the arm connected AND a webcam. Not part of the offline suite.
 Run:  python -m tests.teleop_live      ('q' in the window, or Ctrl+C, to stop)
+      python -m tests.teleop_live --control-law velocity    # T3 A/B (V4)
 """
+import argparse
 import time
 
 import cv2
@@ -84,12 +86,14 @@ def _overlay(teleop, snap) -> np.ndarray:
     return bgr
 
 
-def run() -> None:
+def run(control_law: str = "position") -> None:
     follower = SO101Follower(SO101FollowerConfig(
         port=PORT, id=ROBOT_ID, use_degrees=True,
         max_relative_target=MAX_RELATIVE_TARGET,
     ))
-    teleop = MarkerlessTeleop(MarkerlessTeleopConfig(camera_index=CAMERA_INDEX))
+    teleop = MarkerlessTeleop(MarkerlessTeleopConfig(camera_index=CAMERA_INDEX,
+                                                     control_law=control_law))
+    print(f"control_law={control_law}")
 
     follower.connect(calibrate=False)
     try:
@@ -127,4 +131,7 @@ def run() -> None:
 
 
 if __name__ == "__main__":
-    run()
+    ap = argparse.ArgumentParser(description="hardware teleop harness (see module docstring)")
+    ap.add_argument("--control-law", choices=("position", "velocity"), default="position",
+                    help="PLAN T3 A/B flag (default: position, the pre-T3 path)")
+    run(ap.parse_args().control_law)

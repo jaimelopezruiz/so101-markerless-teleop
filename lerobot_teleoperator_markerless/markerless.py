@@ -1,6 +1,7 @@
 from lerobot.teleoperators.teleoperator import Teleoperator
 from lerobot_teleoperator_markerless.config import MarkerlessTeleopConfig
-from bridge.bridge import RobotArm, M, Blist, limits, THETALIST_PARK, THETALIST_NEUTRAL
+from bridge.bridge import (RobotArm, M, Blist, limits, THETALIST_PARK, THETALIST_NEUTRAL,
+                           validate_velocity_params)
 from perception.perception_thread import PerceptionThread
 import time
 import numpy as np
@@ -36,6 +37,32 @@ class MarkerlessTeleop(Teleoperator):
         self._tel_dts = []         # measured dt samples this window
         self._tel_over = 0         # ticks whose dt exceeded _dt_max
 
+        # --- control law (PLAN T3 A/B flag) ---------------------------------
+        if config.control_law not in ("position", "velocity"):
+            raise ValueError(f"control_law must be 'position' or 'velocity', got {config.control_law!r}")
+        self._velocity = config.control_law == "velocity"
+        # Velocity-law parameters in the units RobotArm.velocity_step takes.
+        self._vel_kwargs = dict(
+            dt_max=self._dt_max,
+            kp=config.vel_kp,
+            k0=config.vel_k0,
+            v_max=np.radians(np.asarray(config.vel_max_dps, dtype=float)),
+            null_cap=float(np.radians(config.vel_null_cap_dps)),
+            accel_ramp_s=config.vel_accel_ramp_s,
+        )
+        if self._velocity:
+            # Fail at construction, not at the instant the gate arms: a CLI typo
+            # (e.g. a short --teleop.vel_max_dps) would otherwise connect,
+            # calibrate and run the gate before raising. Position mode ignores
+            # these fields, so it is not checked (and behaves exactly as before).
+            try:
+                validate_velocity_params(n_joints=len(self.arm.theta_prev), **self._vel_kwargs)
+            except ValueError as e:
+                raise ValueError(
+                    "invalid velocity-law config (vel_kp, vel_k0, vel_null_cap_dps, vel_max_dps, "
+                    f"vel_accel_ramp_s, dt_max_factor / nominal_fps -> dt_max): {e}") from None
+        self._tel_bind = np.zeros(3, dtype=int)   # ticks where the task / null / accel limiter bound
+
     @property 
     def feedback_features(self) -> dict[str, type]:      # Nothing while we don't have channels back to operator (haptics, force...)
         return {}
@@ -54,16 +81,22 @@ class MarkerlessTeleop(Teleoperator):
         self._last_frame_id = -1
         self._armed = False
         self._ready_count = 0
+        self._last_xz = None
         self._dt = None
         self._last_tick = None
         self._tel_t0 = None
         self._tel_ticks = self._tel_frames = self._tel_over = 0
         self._tel_dts = []
+        self._tel_bind[:] = 0
+        self.arm.reset_to_park()      # theta_prev/prev_dir at PARK, velocity path from rest
 
     def get_action(self) -> dict[str, float]:
-        """One tick. Maps + solves only on a NEW, trustworthy frame; every other
-        path falls through to hold-last (theta_prev is already the last good
-        pose, since solve() advances it only on IK success)."""
+        """One tick. Maps on every NEW, trustworthy frame. Then, by control_law:
+        position: solves only on that new frame; every other path falls through
+          to hold-last (theta_prev is already the last good pose, since solve()
+          advances it only on IK success).
+        velocity: once armed, steps toward the latest mapped target on EVERY
+          tick, fresh or stale, integrating against the measured dt."""
         now = time.perf_counter()
         # Measured control period. None on the first tick, and long whenever the
         # caller stalled; the velocity controller must treat both as
@@ -85,9 +118,16 @@ class MarkerlessTeleop(Teleoperator):
             x, z = self.arm.map_target(snap.shoulder, snap.wrist)
             self._last_xz = (x, z)
             if self._armed:
-                self.arm.solve(x, z)     # advances arm.theta_prev on IK success
+                if not self._velocity:
+                    self.arm.solve(x, z)     # advances arm.theta_prev on IK success
             else:
                 self._gate(x, z)
+
+        if self._velocity and self._armed:
+            # Every tick, toward the latest target. _last_xz is set whenever the
+            # gate arms, so it is never None here. A None/stalled dt is handled
+            # inside velocity_step (no integration that tick).
+            self.arm.velocity_step(*self._last_xz, self._dt, **self._vel_kwargs)
 
         self._telemetry(now, fresh)
         return self.arm.to_action(self.arm.theta_prev)
@@ -111,6 +151,9 @@ class MarkerlessTeleop(Teleoperator):
             self._tel_dts.append(self._dt)
             if self._dt > self._dt_max:
                 self._tel_over += 1
+        d = self.arm.vel_diag
+        if self._velocity and self._armed and not d.get("skipped", True):
+            self._tel_bind += [d["s_task"] < 1.0, d["s_null"] < 1.0, d["s_acc"] < 1.0]
 
         window = now - self._tel_t0
         if window < self.config.log_every_s or not self._tel_dts:
@@ -121,10 +164,13 @@ class MarkerlessTeleop(Teleoperator):
               f"frames {self._tel_frames / window:5.1f} Hz | "
               f"dt {np.median(dts):5.1f} ms med "
               f"({dts.min():.1f}-{dts.max():.1f}) | "
-              f"over {self._dt_max * 1e3:.0f} ms: {self._tel_over}")
+              f"over {self._dt_max * 1e3:.0f} ms: {self._tel_over}" +
+              (f" | bound task/null/acc {self._tel_bind[0]}/{self._tel_bind[1]}/{self._tel_bind[2]}"
+               if self._velocity else ""))
         self._tel_t0 = now
         self._tel_ticks = self._tel_frames = self._tel_over = 0
         self._tel_dts = []
+        self._tel_bind[:] = 0
 
     def _gate(self, x: float, z: float) -> None:
         """Ready-pose gate. Arms teleop once the mapped target has sat within
