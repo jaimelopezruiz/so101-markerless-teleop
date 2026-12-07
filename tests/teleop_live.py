@@ -10,6 +10,9 @@ C4's acceptance is checked against:
 Needs the arm connected AND a webcam. Not part of the offline suite.
 Run:  python -m tests.teleop_live      ('q' in the window, or Ctrl+C, to stop)
       python -m tests.teleop_live --control-law velocity    # T3 A/B (V4)
+      python -m tests.teleop_live --camera-index 1 --port COM5
+      (--camera-index and --port default to CAMERA_INDEX and PORT below; find the
+      camera index with python -m tests.camera_probe)
 """
 import argparse
 import time
@@ -21,9 +24,9 @@ from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 from bridge import bridge
 from lerobot_teleoperator_markerless import MarkerlessTeleop, MarkerlessTeleopConfig
 
-PORT = "COM3"                 # find with lerobot's find_port utility
+PORT = "COM8"                 # find with lerobot's find_port utility
 ROBOT_ID = "jlo"              # must match the id set when calibrating the arm
-CAMERA_INDEX = 0
+CAMERA_INDEX = 2
 MAX_RELATIVE_TARGET = 10.0    # float! an int raises TypeError inside lerobot
 DT = 1 / 30                   # control tick; must match MarkerlessTeleopConfig.nominal_fps
 STARTUP_STEP_DEG = 5.0
@@ -86,14 +89,15 @@ def _overlay(teleop, snap) -> np.ndarray:
     return bgr
 
 
-def run(control_law: str = "position") -> None:
+def run(control_law: str = "position", camera_index: int = CAMERA_INDEX,
+        port: str = PORT) -> None:
     follower = SO101Follower(SO101FollowerConfig(
-        port=PORT, id=ROBOT_ID, use_degrees=True,
+        port=port, id=ROBOT_ID, use_degrees=True,
         max_relative_target=MAX_RELATIVE_TARGET,
     ))
-    teleop = MarkerlessTeleop(MarkerlessTeleopConfig(camera_index=CAMERA_INDEX,
+    teleop = MarkerlessTeleop(MarkerlessTeleopConfig(camera_index=camera_index,
                                                      control_law=control_law))
-    print(f"control_law={control_law}")
+    print(f"control_law={control_law} camera_index={camera_index} port={port}")
 
     follower.connect(calibrate=False)
     try:
@@ -134,4 +138,9 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="hardware teleop harness (see module docstring)")
     ap.add_argument("--control-law", choices=("position", "velocity"), default="position",
                     help="PLAN T3 A/B flag (default: position, the pre-T3 path)")
-    run(ap.parse_args().control_law)
+    ap.add_argument("--camera-index", type=int, default=CAMERA_INDEX,
+                    help=f"webcam index for perception (default: CAMERA_INDEX = {CAMERA_INDEX})")
+    ap.add_argument("--port", default=PORT,
+                    help=f"follower arm serial port (default: PORT = {PORT})")
+    args = ap.parse_args()
+    run(args.control_law, camera_index=args.camera_index, port=args.port)

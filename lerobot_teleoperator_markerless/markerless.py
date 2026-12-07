@@ -6,6 +6,9 @@ from perception.perception_thread import PerceptionThread
 import time
 import numpy as np
 
+# calibrate() gives up if the camera delivers no frame at all this long after ENTER.
+CALIB_NO_FRAME_TIMEOUT_S = 10.0
+
 class MarkerlessTeleop(Teleoperator):
     config_class = MarkerlessTeleopConfig
     name = "markerless"
@@ -214,19 +217,53 @@ class MarkerlessTeleop(Teleoperator):
         return {k: float for k in self.arm.to_action(self.arm.theta_prev)}
 
     def calibrate(self) -> None:
+        """Measures the operator's arm length from n_calib_frames usable frames
+        (right-arm visibility >= vis_thresh). Prints a throttled [calib] line
+        (frames delivered since ENTER, usable samples so far, latest right-arm
+        visibility) so a wrong camera index or an arm out of view is visible
+        instead of a silent wait. Raises RuntimeError if no frame arrives within
+        CALIB_NO_FRAME_TIMEOUT_S of ENTER; frames that arrive with the arm not
+        usable keep it waiting. Perception thread errors are re-raised."""
         stop = False
         last_id = -1
+        n_usable = 0
         self.arm.start_calibration()
         input(f"Extend RIGHT arm towards the front (facing perpendicularly to camera) and press ENTER....")
+        t_enter = time.perf_counter()
+        snap0 = self.perception.latest()
+        id_at_enter = snap0.frame_id if snap0 is not None else 0   # frame_id counts from 1
+        last_print = None
         while not stop:
             if self.perception.error is not None:
                 raise self.perception.error
-            if (snap := self.perception.latest()) is not None:
+            snap = self.perception.latest()
+            if snap is not None:
                 if snap.frame_id != last_id:
                     last_id = snap.frame_id
                     if snap.visibility is not None and snap.visibility >= self.config.vis_thresh:
+                        n_usable += 1
                         if self.arm.calibrate(snap.shoulder, snap.wrist, n_samples=self.config.n_calib_frames):
                                 stop = True
+            now = time.perf_counter()
+            n_frames = 0 if snap is None else snap.frame_id - id_at_enter
+            if stop:
+                print(f"[calib] done: arm length {self.arm.arm_length:.3f} m "
+                      f"(median of {self.config.n_calib_frames} samples)")
+            elif n_frames == 0 and now - t_enter >= CALIB_NO_FRAME_TIMEOUT_S:
+                raise RuntimeError(
+                    f"camera index {self.config.camera_index} opened but delivered no frames "
+                    f"within {CALIB_NO_FRAME_TIMEOUT_S:.0f} s of ENTER; check which index is "
+                    f"which with `python -m tests.camera_probe`")
+            elif last_print is None or now - last_print >= 0.5:
+                last_print = now
+                if snap is None:
+                    vis = "no frame yet"
+                elif snap.visibility is None:
+                    vis = "no person"
+                else:
+                    vis = f"{snap.visibility:.2f} (need >= {self.config.vis_thresh:.2f})"
+                print(f"[calib] frames {n_frames} | usable samples {n_usable}/"
+                      f"{self.config.n_calib_frames} | right-arm visibility {vis}")
             time.sleep(0.01)
     
     def connect(self, calibrate: bool = True) -> None:
