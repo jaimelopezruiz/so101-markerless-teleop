@@ -73,26 +73,34 @@ NULLSPACE_GAIN = 0.3
 # are rates in 1/s, not per-iteration fractions: NULLSPACE_GAIN above is 30% of
 # the error per DLS iteration and means nothing per second (PLAN, "Gains become
 # rates").
-# PROVISIONAL numbers, all of them: each sits inside the range PLAN gives, none
-# is tuned on hardware. Every one is overridable from MarkerlessTeleopConfig
+# Status: VEL_MAX_DPS and VEL_ACCEL_RAMP_S are decided (agent-tickets/decisions.md
+# D2.1-D2.3); the gains (VEL_KP, VEL_K0, VEL_NULL_CAP_DPS) are still PROVISIONAL,
+# each inside the range PLAN gives. None is tuned on hardware yet. Every one is
+# overridable from MarkerlessTeleopConfig
 # (so from the lerobot-record CLI, e.g. --teleop.vel_kp=12).
 VEL_KP = 10.0               # 1/s, task-space tracking gain (PLAN: 8-15)
 VEL_K0 = 3.0                # 1/s, null-space posture gain (PLAN: 2-5)
 VEL_NULL_CAP_DPS = 12.0     # deg/s, 2-norm budget of the null term (PLAN: 10-15)
-# Per-joint velocity caps, deg/s. lift/elbow/wrist_flex: V3 change-to-change p95
-# x 1.2 on markerless_c6 (experiments/c6_velocity_caps.py). Which V3 estimator
-# feeds these is an OPEN decision. pan and wrist_roll have no motion in c6, so
-# no data-derived cap exists: 30 is a placeholder that only has to exceed the
-# null budget. Each cap must exceed VEL_NULL_CAP_DPS (the task term gets the rest).
-VEL_MAX_DPS = (30.0, 84.3, 43.4, 63.6, 30.0)
+# Per-joint velocity caps, deg/s (pan, lift, elbow, wrist_flex, wrist_roll): set C
+# from docs/research/velocity-caps-evidence.md, i.e. change_to_change p95 x 1.2 of
+# the max across markerless_c6 and three external leader-follower datasets
+# (lerobot/svla_so100_pickplace, lerobot/svla_so100_sorting,
+# StrandsAgents/so101_arm1_fill_trim). pan and wrist_roll take set C's values too
+# but stay untested until the hand source drives them. Not tuned on hardware.
+# Each cap must exceed VEL_NULL_CAP_DPS (the task term gets the rest).
+VEL_MAX_DPS = (79.1, 120.2, 126.6, 63.6, 44.3)
 VEL_ACCEL_RAMP_S = 0.12     # s; a_max = v_max / ramp (PLAN: 0.1-0.15)
 # Constraints to respect when retuning (G4 review). velocity_step integrates one
 # explicit-Euler step per tick, and a tick may be as long as dt_max (dt_max_factor
-# / nominal_fps, 100 ms at the defaults) before it is skipped. So the worst single
-# step is v_max * dt_max (84.3 deg/s -> 8.4 deg, under the max_relative_target=10
-# backstop; 100 deg/s or more would not be), and the task loop needs kp * dt_max < 2
-# to stay stable (kp=10 -> 1.0, kp=15 -> 1.5, kp>=20 unstable at a 100 ms tick).
-# These are NOT enforced: where to draw the line is Jaime's call.
+# / nominal_fps, 2/30 s = 66.7 ms at the defaults) before it is skipped. So the
+# worst single step is v_max * dt_max: elbow 126.6 x 0.0667 = 8.4 deg and lift
+# 120.2 x 0.0667 = 8.0 deg, under the max_relative_target=10 backstop. That bound
+# is NOT enforced (the teleop cannot see the robot's max_relative_target). The task
+# loop needs kp * dt_max < 2 to stay stable (kp=10 -> 0.67 at the defaults); this
+# one IS enforced by validate_velocity_params.
+# There is no switch to disable acceleration limiting: accel_ramp_s = 1e-3 s
+# effectively disables it (the allowed per-tick speed change is then about
+# 33 x v_max at 30 Hz).
 DLS_LAMBDA = 0.01           # damping for the velocity path; same as IKinBodyDLS's default,
                             # and the lambda the PLAN leakage numbers were computed at
 
@@ -123,7 +131,8 @@ def validate_velocity_params(*, kp, k0, v_max, null_cap, accel_ramp_s, dt_max,
     -36x velocity in the G4 review), zero accel_ramp_s divides by zero, and NaN
     passes every comparison. Units as velocity_step: kp, k0 in 1/s; v_max,
     null_cap in rad/s; accel_ramp_s, dt_max in s. Gains and null_cap may be 0
-    (kp=0 is the open-loop test); the time constants and lam must be > 0."""
+    (kp=0 is the open-loop test); the time constants and lam must be > 0, and
+    kp * dt_max must be < 2, the stability bound of the explicit-Euler task loop."""
     def num(name, val, strict):
         try:
             f = float(val)
@@ -148,6 +157,9 @@ def validate_velocity_params(*, kp, k0, v_max, null_cap, accel_ramp_s, dt_max,
     if np.any(v - float(null_cap) <= 0.0):
         raise ValueError(f"every v_max must exceed null_cap ({float(null_cap):.3f} rad/s); "
                          f"got {np.round(v, 3).tolist()}")
+    if float(kp) * float(dt_max) >= 2.0:
+        raise ValueError(f"kp * dt_max must be < 2 (explicit-Euler stability bound), "
+                         f"got {float(kp)} * {float(dt_max)} = {float(kp) * float(dt_max):.3f}")
     return v
 
 
@@ -194,14 +206,20 @@ class RobotArm:
 
     def reset_to_park(self) -> None:
         """Back to the constructor's pose state: theta_prev and prev_dir at PARK,
-        velocity state at rest, last velocity diagnostics cleared. Called by
-        MarkerlessTeleop.configure() so a reconnect starts parked, as its gate
-        comment promises. Does not touch calibration or the one-euro filter. On a
-        fresh arm this changes nothing (the position path is bit-identical)."""
+        velocity state at rest, last velocity diagnostics cleared, and the one-euro
+        filter state (prev_filtered, prev_raw, dx_filtered, prev_time) cleared so
+        the first frame after a reconnect re-initialises it. Called by
+        MarkerlessTeleop.configure() so a reconnect is a clean start, as its gate
+        comment promises. Does not touch calibration or the filter parameters. On
+        a fresh arm this changes nothing (the position path is bit-identical)."""
         self.theta_prev = self._theta_park.copy()
         self.prev_dir = self._prev_dir_park.copy()
         self.qdot_prev[:] = 0.0
         self.vel_diag = {}
+        self.prev_filtered = None
+        self.prev_raw = None
+        self.dx_filtered = None
+        self.prev_time = None
 
     @staticmethod
     def _ema_alpha(cutoff: float, dt: float) -> float:
@@ -395,17 +413,18 @@ class RobotArm:
 
     def _on_dt_discontinuity(self, dt) -> None:
         """Seam: what a skipped tick (dt None / non-positive / > dt_max) does to
-        the velocity state. The skip itself is decided (PLAN T2); what happens to
-        qdot_prev is NOT (open decision, see the V3/V4 agent report).
-        PROVISIONAL: zero it, so the first tick after a stall re-ramps from rest
+        the velocity state. The skip itself is decided (PLAN T2), and so is what
+        happens to qdot_prev (decisions.md, open decision 4, 2026-12-06):
+        zero it, so the first tick after a stall re-ramps from rest
         under the acceleration cap (the servo has stopped by then anyway). The
         alternative is to keep it and resume at the pre-stall velocity."""
         self.qdot_prev = np.zeros_like(self.qdot_prev)
 
     def _apply_joint_limits(self, theta, theta_next, qd, dt):
         """Seam: joint POSITION limits on the integrated command. PLAN T3 does not
-        settle how the velocity path treats them (open decision, see the V3/V4
-        agent report). PROVISIONAL: the position path's rule, clip to the URDF
+        settle how the velocity path treats them; decisions.md D1 (2026-12-07)
+        keeps clip as the baseline until the IK orientation work and the hardware
+        A/B: the position path's rule, clip to the URDF
         limits (IKinBodyDLS clamps every iterate), with qdot_prev set to the
         velocity actually realised, so the accel limiter does not keep pushing
         into a stop. Note a clip is per-joint, i.e. exactly the non-uniform

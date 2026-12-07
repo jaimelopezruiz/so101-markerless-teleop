@@ -16,6 +16,10 @@ Checks
   (f) closed-loop arming settle stays well under the PLAN bound (regression ceiling)
   (g) the rate telemetry line, including the velocity limiter counts, actually runs
   (h) c6_velocity_caps pre-arming exclusion
+  (i) kp * dt_max >= 2 (explicit-Euler stability bound) is rejected with ValueError
+      by velocity_step and by MarkerlessTeleop.__init__; just under 2 stays legal
+  (j) reset_to_park() / configure() clears the one-euro filter state, so the first
+      frame after a reconnect maps exactly as on a fresh arm
 """
 import contextlib
 import importlib.util
@@ -272,6 +276,59 @@ def check_h():
           f"{v_all['per_tick_all'][:, 1].max():.0f} -> {v_arm['per_tick_all'][:, 1].max():.0f} deg/s")
 
 
+# --- (i) kp * dt_max stability bound ---------------------------------------------------
+def check_i():
+    print("(i) kp * dt_max < 2 validation")
+    far = polar_xz(0.30, 20.0)
+    kp_edge = 2.0 / DT_MAX
+    for kp in (kp_edge, 1.5 * kp_edge):
+        arm = new_arm()
+        th0 = arm.theta_prev.copy()
+        raises_value_error(lambda: arm.velocity_step(*far, NOMINAL_DT, **vel_kwargs(kp=kp)),
+                           f"velocity_step kp*dt_max={kp * DT_MAX:.3f}")
+        assert np.array_equal(arm.theta_prev, th0)
+    for kp in (0.0, 0.99 * kp_edge):                       # kp=0 (open loop) and just under the bound
+        arm = new_arm()
+        arm.velocity_step(*far, NOMINAL_DT, **vel_kwargs(kp=kp))
+        assert not arm.vel_diag["skipped"]
+    Teleop, Cfg = _teleop_cls()
+    raises_value_error(lambda: Teleop(Cfg(control_law="velocity", log_every_s=0, vel_kp=kp_edge)),
+                       "MarkerlessTeleop vel_kp at the bound")
+    raises_value_error(lambda: Teleop(Cfg(control_law="velocity", log_every_s=0, vel_kp=10.0,
+                                          dt_max_factor=6.0)),
+                       "MarkerlessTeleop dt_max_factor pushing kp*dt_max to 2")
+    Teleop(Cfg(control_law="position", log_every_s=0, vel_kp=kp_edge))   # unused in position mode
+    print(f"    kp*dt_max = 2.0 and 3.0 rejected (dt_max {DT_MAX * 1e3:.1f} ms, kp {kp_edge:.1f} "
+          f"and {1.5 * kp_edge:.1f}/s), also via vel_kp and via dt_max_factor; kp=0 and kp*dt_max=1.98 legal")
+
+
+# --- (j) one-euro filter reset on reconnect ---------------------------------------------
+def check_j():
+    print("(j) reset_to_park clears the one-euro filter state")
+    Teleop, Cfg = _teleop_cls()
+    CLOCK.t = 1000.0
+    for law in ("velocity", "position"):
+        t = Teleop(Cfg(control_law=law, log_every_s=0))
+        t.arm.arm_length = ARM_LEN
+        sh = SimpleNamespace(x=0.0, y=0.0)
+        for k in range(30):                                # feed a moving hand through the filter
+            CLOCK.t += NOMINAL_DT
+            t.arm.map_target(sh, SimpleNamespace(x=0.3 + 0.01 * k, y=0.2 - 0.005 * k))
+        assert t.arm.prev_filtered is not None and t.arm.prev_time is not None
+        assert t.arm.prev_raw is not None and np.any(t.arm.dx_filtered)
+        t.configure()                                      # calls arm.reset_to_park()
+        assert t.arm.prev_filtered is None and t.arm.prev_raw is None, law
+        assert t.arm.dx_filtered is None and t.arm.prev_time is None, law
+        # the first frame after the reset maps exactly as on a fresh arm
+        fresh = new_arm()
+        fresh.arm_length = ARM_LEN
+        CLOCK.t += 5.0
+        w = SimpleNamespace(x=0.1, y=0.4)
+        assert t.arm.map_target(sh, w) == fresh.map_target(sh, w), law
+    print("    both control laws: prev_filtered, prev_raw, dx_filtered, prev_time -> None after "
+          "configure(); next frame maps as on a fresh arm")
+
+
 def main():
     check_a()
     check_b()
@@ -281,6 +338,8 @@ def main():
     check_f()
     check_g()
     check_h()
+    check_i()
+    check_j()
     time.perf_counter = TV._REAL_PERF_COUNTER
     print("\nOK  velocity guard checks passed.")
 

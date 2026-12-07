@@ -103,7 +103,7 @@ from kinematics.core import FKinBody                              # noqa: E402
 from kinematics.ik import dls_operator                            # noqa: E402
 
 NOMINAL_DT = 1 / 30
-DT_MAX = 3.0 * NOMINAL_DT            # V2 default dt_max_factor=3 at 30 fps
+DT_MAX = 2.0 * NOMINAL_DT            # default dt_max_factor=2 at 30 fps (T3 decision D3.1)
 EPS = 1e-12
 
 

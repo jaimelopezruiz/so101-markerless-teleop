@@ -36,7 +36,14 @@ deg/s on lift in c6), not a motion speed. By default every episode's leading run
 of identical actions is dropped when it is at least --prearm-min-ticks long (the
 snap tick is dropped with it). Cadence holds at an episode start are 1-3 ticks, so
 they are kept. --include-prearming restores the old behaviour. The default is
-PROVISIONAL (exclude); flip it if the parked frames should count.
+exclude (decided 2026-12-07 with D3.4: the parked frames are the operator
+waiting for the gate, not motion).
+Why --prearm-min-ticks defaults to 10 (decided 2026-12-07, D3.4): on c6 the
+leading parked run is 539 frames (episode 0), the other episodes start moving
+within 1 or 2 frames, and runs of identical actions during motion never exceed 3
+ticks, so any value from 4 to 538 gives identical results. 10 ticks (0.33 s at 30
+fps) sits inside that gap with margin on both sides. The gap is a property of c6:
+check it again before reusing the default on a new dataset.
 
 Cap rule (decided in PLAN): percentile of the chosen distribution x margin,
 with percentile ~90-95 and margin 1.2. A joint with too little motion in the

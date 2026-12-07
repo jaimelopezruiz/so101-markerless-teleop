@@ -38,9 +38,13 @@ class MarkerlessTeleopConfig(TeleoperatorConfig):
     # --dataset.fps, or DT in tests/teleop_live.py).
     nominal_fps: float = 30.0
     # A tick whose measured dt exceeds this multiple of nominal is a
-    # discontinuity (first tick, a pause, a hiccup), not a control interval.
-    # Logged now so the threshold can be checked against real jitter later.
-    dt_max_factor: float = 3.0
+    # discontinuity (first tick, a pause, a hiccup), not a control interval:
+    # the velocity law skips it and re-ramps from rest. 2.0 (66.7 ms at 30 fps)
+    # keeps the worst single step v_max * dt_max under lerobot's
+    # max_relative_target of 10 deg with the set C caps (elbow 8.4 deg, lift
+    # 8.0 deg). Ticks of 67-100 ms now count as stalls: check the "over" count
+    # in the [rate] telemetry during the hardware A/B.
+    dt_max_factor: float = 2.0
     # Seconds between throttled rate/dt log lines; 0 disables the telemetry.
     log_every_s: float = 2.0
 
@@ -53,7 +57,8 @@ class MarkerlessTeleopConfig(TeleoperatorConfig):
     # Select from the CLI with --teleop.control_law=velocity.
     control_law: str = "position"
     # Velocity-law parameters. Defaults live in bridge/bridge.py (VEL_*), and
-    # all of them are PROVISIONAL (see the notes there). Units as named: gains in
+    # the caps and ramp are decided, the gains still PROVISIONAL (see the notes
+    # there and agent-tickets/decisions.md). Units as named: gains in
     # 1/s, speeds in deg/s (lerobot's unit; converted to rad/s at the call).
     vel_kp: float = VEL_KP
     vel_k0: float = VEL_K0
