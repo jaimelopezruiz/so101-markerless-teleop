@@ -1,0 +1,9 @@
+{
+  "contact_joints_deg": null,
+  "direction": [1.0, 0.0, 0.0],
+  "approach_dist_m": 0.08,
+  "cart_speed_mps": 0.03,
+  "hold_s": 1.0,
+  "current_limit_mA": 1200,
+  "temp_limit_c": 55
+}
