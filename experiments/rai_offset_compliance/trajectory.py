@@ -95,6 +95,12 @@ def resolve_contact(cfg: ExperimentConfig, dry_run: bool) -> np.ndarray:
 
 
 def _ik(T_sd, seed, cfg, theta_pref):
+    if cfg.lock_orientation:
+        # Full-pose target. Along a line in the arm's vertical plane the 3 pitch joints set x, z and the
+        # gripper pitch exactly, pan sets yaw and roll is 0, so the pose is reachable without null space.
+        th, ok = IKinBodyDLS(bridge.Blist, bridge.M, T_sd, seed, bridge.limits, eomg=cfg.ik_tol_rad,
+                             ev=cfg.ik_tol_m, position_only=False, maxiters=300)
+        return np.asarray(th, float), bool(ok)
     th, ok = IKinBodyDLS(bridge.Blist, bridge.M, T_sd, seed, bridge.limits, ev=cfg.ik_tol_m,
                          position_only=True, theta_pref=theta_pref, k0=cfg.nullspace_gain, maxiters=300)
     return np.asarray(th, float), bool(ok)
@@ -111,11 +117,20 @@ def build_plan(cfg: ExperimentConfig, delta_mm: float, contact_xyz, *, seed_thet
     d = cfg.direction_unit()
     delta = delta_mm * 1e-3
     contact = np.asarray(contact_xyz, float)
+    lock_seed = None
+    if cfg.lock_orientation:
+        if cfg.contact_joints_deg is None:
+            raise PlanError("lock_orientation needs contact_joints_deg (the captured shape sets the orientation)")
+        th_c = np.radians(np.asarray(cfg.contact_joints_deg, float))
+        th_c[4] = math.radians(cfg.wrist_roll_deg)          # the plan runs at roll 0
+        T_c = FKinBody(bridge.M, bridge.Blist, th_c)
+        contact = T_c[:3, 3].copy()                         # contact point and orientation from the same pose
+        lock_seed = th_c
     start = contact - cfg.approach_dist_m * d
     L = cfg.approach_dist_m + delta
     n = int(math.ceil(L / cfg.path_step_m)) + 1
     s_i = np.linspace(0.0, L, n)
-    R_fixed = FKinBody(bridge.M, bridge.Blist, bridge.THETALIST_NEUTRAL)[:3, :3]
+    R_fixed = T_c[:3, :3] if cfg.lock_orientation else FKinBody(bridge.M, bridge.Blist, bridge.THETALIST_NEUTRAL)[:3, :3]
     theta_pref = np.radians(cfg.theta_pref_deg)
     lim = bridge.limits
     margin = math.radians(cfg.joint_margin_deg)
@@ -129,6 +144,8 @@ def build_plan(cfg: ExperimentConfig, delta_mm: float, contact_xyz, *, seed_thet
     # First point: try a few seeds, keep the first that converges inside the margins.
     rng = np.random.default_rng(0)
     seeds = [] if seed_theta is None else [np.asarray(seed_theta, float)]
+    if lock_seed is not None:
+        seeds.append(lock_seed)
     seeds += [bridge.THETALIST_NEUTRAL, bridge.THETALIST_PARK]
     seeds += [bridge.THETALIST_NEUTRAL + rng.normal(0, 0.3, 5) for _ in range(20)]
     th0 = None

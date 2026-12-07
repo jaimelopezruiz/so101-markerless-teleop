@@ -75,6 +75,18 @@ def read_pos(robot) -> dict:
     return robot.bus.sync_read("Present_Position")
 
 
+def park_gap_report(robot) -> str:
+    """Per-joint present vs park (lerobot deg) so the operator knows which joint to move."""
+    pos = read_pos(robot)
+    parts = []
+    for j in ARM_JOINTS:
+        tgt = PARK_ACTION_GRIPPER0[f"{j}.pos"]
+        gap = pos[j] - tgt
+        flag = "  <-- move" if abs(gap) >= PARK_CHECK_DEG else ""
+        parts.append(f"{j}: now {pos[j]:.1f}, park {tgt:.1f}, off by {gap:+.1f}{flag}")
+    return f"Tolerance {PARK_CHECK_DEG:.0f} deg per joint. " + "; ".join(parts)
+
+
 def at_park(robot) -> bool:
     pos = read_pos(robot)
     return all(abs(pos[j] - PARK_ACTION_GRIPPER0[f"{j}.pos"]) < PARK_CHECK_DEG for j in ARM_JOINTS)
@@ -200,6 +212,50 @@ def safe_shutdown(robot, log=print) -> None:
         log(f"shutdown: disconnect raised ({type(e).__name__}: {e})")
 
 
+def _ramp_timed(robot, target: dict, cfg: ExperimentConfig, clock, tol_deg: float, mon, keys) -> float:
+    """Time-scheduled synchronised move: every joint follows the same smoothstep profile from where it
+    is now to the target, so all joints start and arrive together (a joint with a small move goes slowly,
+    the largest move sets the duration at cfg.ramp_speed_dps peak-average). The command follows the
+    schedule, not the measured position, so a joint that lags under gravity sees a growing error and
+    more torque instead of stalling. Same safety checks as the lead policy; a lag beyond
+    cfg.max_tracking_error_deg aborts. After the schedule ends, holds the target until within tol_deg
+    or cfg.ramp_stall_s passes, and returns the remaining gap."""
+    p = read_pos(robot)
+    q0 = {k: p[k.removesuffix(".pos")] for k in keys}
+    dist = max(abs(target[k] - q0[k]) for k in keys)
+    T = max(dist / max(cfg.ramp_speed_dps, 1e-6), 0.5)
+    t0 = clock.time()
+    gap = dist
+    t_end = None
+    while True:
+        now = clock.time()
+        s = min((now - t0) / T, 1.0)
+        w = s * s * (3.0 - 2.0 * s)                  # smoothstep: zero velocity at both ends
+        cmd = {k: q0[k] + w * (target[k] - q0[k]) for k in keys}
+        robot.send_action(cmd)
+        clock.sleep(cfg.ramp_dt_s)
+        p = read_pos(robot)
+        cur = read_current_mA(robot)
+        mon.update_temps(robot, clock.time())
+        reason = mon.check(cur)
+        if reason is None:
+            te = max(abs(p[k.removesuffix(".pos")] - cmd[k]) for k in keys)
+            if te > cfg.max_tracking_error_deg:
+                reason = f"tracking error {te:.1f} deg > {cfg.max_tracking_error_deg}"
+        if reason:
+            raise SafetyAbort(f"during ramp: {reason}")
+        gap = max(abs(target[k] - p[k.removesuffix(".pos")]) for k in keys)
+        if s >= 1.0:
+            if gap <= tol_deg:
+                break
+            t_end = t_end if t_end is not None else clock.time()
+            if clock.time() - t_end > cfg.ramp_stall_s:
+                break                                   # settled short of the target (sag, friction, obstacle)
+    if "gripper.pos" in target:
+        robot.send_action({"gripper.pos": target["gripper.pos"]})
+    return float(gap)
+
+
 def ramp_to(robot, target: dict, cfg: ExperimentConfig, clock, tol_deg: float, max_steps: int = 600,
             monitor: SafetyMonitor | None = None) -> float:
     """Closed-loop synchronised ramp (same policy as main.py / tests/teleop_live.py).
@@ -207,6 +263,8 @@ def ramp_to(robot, target: dict, cfg: ExperimentConfig, clock, tol_deg: float, m
     and gives up early (returns the remaining gap) when the gap stops shrinking for cfg.ramp_stall_s."""
     mon = monitor or SafetyMonitor(cfg)
     keys = [k for k in target if k != "gripper.pos"]
+    if cfg.ramp_mode == "timed":
+        return _ramp_timed(robot, target, cfg, clock, tol_deg, mon, keys)
     gap, best, t_best, last_cmd = np.inf, np.inf, clock.time(), None
     for _ in range(max_steps):
         now = clock.time()
@@ -257,7 +315,8 @@ def set_gains(robot, cfg: ExperimentConfig, gain: GainSetting, *, torque_already
     else:
         if not at_park(robot):
             raise PreflightRefusal("Refusing to disable torque to write gains: the arm is not in the park pose. "
-                               "Rest it in park (or run a park ramp) first.")
+                               "Rest it in park (or run a park ramp) first. "
+                               + park_gap_report(robot))
         with robot.bus.torque_disabled():
             write_all()
             # re-enable below must not chase a stale Goal_Position: set goal = present first
@@ -446,6 +505,8 @@ def main(argv=None):
     ap.add_argument("--trial", type=int, default=0)
     a = ap.parse_args(argv)
     cfg = load_config(a.config, a.set)
+    global PARK_CHECK_DEG
+    PARK_CHECK_DEG = float(cfg.park_check_deg)
     contact = resolve_contact(cfg, a.dry_run)
     plan = build_plan(cfg, a.delta_mm, contact)
     clock = VirtualClock() if a.dry_run else RealClock()

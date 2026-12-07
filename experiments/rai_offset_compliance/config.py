@@ -37,6 +37,7 @@ GAINS = {
     "stiff": GainSetting(P=32, I=0, D=32),
     "soft": GainSetting(P=8, I=0, D=32),
     "lerobot_default": GainSetting(P=16, I=0, D=32),
+    "soft12": GainSetting(P=12, I=0, D=32),        # fallback soft level if P=8 cannot lift the arm
 }
 
 # What lerobot writes on connect; restored on exit.
@@ -87,7 +88,13 @@ class ExperimentConfig:
     max_tracking_error_deg: float = 20.0
     start_tol_deg: float = 4.0         # after ramping to the start pose
     park_tol_deg: float = 1.5
+    park_check_deg: float = 10.0       # max per-joint distance from PARK before a gain write (torque off ~1 s)
     ramp_step_deg: float = 3.0
+    lock_orientation: bool = False     # True: hold the captured gripper orientation (full-pose IK), so every point
+                                       # of the gripper, jaw tip included, moves along the commanded straight line
+    ik_tol_rad: float = 2e-3           # orientation tolerance for the full-pose IK (lock_orientation)
+    ramp_mode: str = "timed"          # 'timed': all joints follow one time schedule and arrive together; 'lead': old 3-deg-lead policy
+    ramp_speed_dps: float = 30.0       # timed mode: speed of the joint with the largest move (others scale down)
     ramp_dt_s: float = 0.03
     temp_read_period_s: float = 0.5
     abort_action: str = "disable"      # 'disable' = torque off immediately (arm will drop)

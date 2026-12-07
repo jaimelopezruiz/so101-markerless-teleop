@@ -54,6 +54,8 @@ def main(argv=None):
     ap.add_argument("--stop-on-abort", action=argparse.BooleanOptionalAction, default=True)
     a = ap.parse_args(argv)
     cfg = load_config(a.config, a.set)
+    import experiments.rai_offset_compliance.run_trial as _rt
+    _rt.PARK_CHECK_DEG = float(cfg.park_check_deg)
     gains = a.gains.split(",")
     deltas = [float(x) for x in a.deltas.split(",")]
     for g in gains:
