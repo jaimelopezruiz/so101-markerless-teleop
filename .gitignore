@@ -36,3 +36,8 @@ docs/media/tests/
 
 # Agent context file (local, like CLAUDE.md)
 GEMINI.md
+
+# Agent tickets and reports stay local; the decisions log is tracked
+agent-reports/
+agent-tickets/*
+!agent-tickets/decisions.md
