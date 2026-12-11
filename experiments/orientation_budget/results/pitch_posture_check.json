@@ -1,0 +1,243 @@
+{
+  "rule": "C10+post12",
+  "s1_pitch_steps": [
+    {
+      "start": "neutral_wr0",
+      "policy": "default",
+      "err_12s_deg": 1.6232,
+      "pos_exc_max_mm": 0.504,
+      "final_wr_deg": 0.092
+    },
+    {
+      "start": "neutral_wr0",
+      "policy": "off_in_pitch",
+      "err_12s_deg": 0.0477,
+      "pos_exc_max_mm": 0.096,
+      "final_wr_deg": 0.176
+    },
+    {
+      "start": "neutral_wr0",
+      "policy": "wrist_roll_in_pitch",
+      "err_12s_deg": 0.0477,
+      "pos_exc_max_mm": 0.096,
+      "final_wr_deg": 0.0
+    },
+    {
+      "start": "neutral_wr45",
+      "policy": "default",
+      "err_12s_deg": 1.5958,
+      "pos_exc_max_mm": 5.636,
+      "final_wr_deg": 0.091
+    },
+    {
+      "start": "neutral_wr45",
+      "policy": "off_in_pitch",
+      "err_12s_deg": 0.043,
+      "pos_exc_max_mm": 5.636,
+      "final_wr_deg": 39.237
+    },
+    {
+      "start": "neutral_wr45",
+      "policy": "wrist_roll_in_pitch",
+      "err_12s_deg": 0.0576,
+      "pos_exc_max_mm": 5.636,
+      "final_wr_deg": 0.0
+    },
+    {
+      "start": "forward_wr0",
+      "policy": "default",
+      "err_12s_deg": 2.5716,
+      "pos_exc_max_mm": 0.544,
+      "final_wr_deg": 0.145
+    },
+    {
+      "start": "forward_wr0",
+      "policy": "off_in_pitch",
+      "err_12s_deg": 0.0889,
+      "pos_exc_max_mm": 0.092,
+      "final_wr_deg": 0.194
+    },
+    {
+      "start": "forward_wr0",
+      "policy": "wrist_roll_in_pitch",
+      "err_12s_deg": 0.0889,
+      "pos_exc_max_mm": 0.092,
+      "final_wr_deg": 0.0
+    },
+    {
+      "start": "forward_wr45",
+      "policy": "default",
+      "err_12s_deg": 2.4859,
+      "pos_exc_max_mm": 5.635,
+      "final_wr_deg": 0.143
+    },
+    {
+      "start": "forward_wr45",
+      "policy": "off_in_pitch",
+      "err_12s_deg": 0.0805,
+      "pos_exc_max_mm": 5.635,
+      "final_wr_deg": 38.518
+    },
+    {
+      "start": "forward_wr45",
+      "policy": "wrist_roll_in_pitch",
+      "err_12s_deg": 0.1015,
+      "pos_exc_max_mm": 5.635,
+      "final_wr_deg": 0.0
+    }
+  ],
+  "s4_jointstops": [
+    {
+      "set": "pitch_down90",
+      "mode": "pitch",
+      "policy": "default",
+      "med_mm": 0.45,
+      "p95_mm": 0.944,
+      "max_mm": 3.898,
+      "conv_lt_1mm": 19,
+      "deadlocks": 0
+    },
+    {
+      "set": "pitch_down90",
+      "mode": "pitch",
+      "policy": "off_in_pitch",
+      "med_mm": 0.202,
+      "p95_mm": 0.634,
+      "max_mm": 0.709,
+      "conv_lt_1mm": 20,
+      "deadlocks": 0
+    },
+    {
+      "set": "pitch_down90",
+      "mode": "pitch",
+      "policy": "wrist_roll_in_pitch",
+      "med_mm": 0.202,
+      "p95_mm": 0.635,
+      "max_mm": 0.712,
+      "conv_lt_1mm": 20,
+      "deadlocks": 0
+    },
+    {
+      "set": "pitch_up45",
+      "mode": "pitch",
+      "policy": "default",
+      "med_mm": 0.517,
+      "p95_mm": 7.647,
+      "max_mm": 68.949,
+      "conv_lt_1mm": 14,
+      "deadlocks": 4
+    },
+    {
+      "set": "pitch_up45",
+      "mode": "pitch",
+      "policy": "off_in_pitch",
+      "med_mm": 0.072,
+      "p95_mm": 2.918,
+      "max_mm": 3.303,
+      "conv_lt_1mm": 17,
+      "deadlocks": 0
+    },
+    {
+      "set": "pitch_up45",
+      "mode": "pitch",
+      "policy": "wrist_roll_in_pitch",
+      "med_mm": 0.072,
+      "p95_mm": 2.918,
+      "max_mm": 3.303,
+      "conv_lt_1mm": 17,
+      "deadlocks": 0
+    },
+    {
+      "set": "pr_down90_roll90",
+      "mode": "pitch_roll",
+      "policy": "default",
+      "med_mm": 0.539,
+      "p95_mm": 1.674,
+      "max_mm": 6.264,
+      "conv_lt_1mm": 17,
+      "deadlocks": 2
+    },
+    {
+      "set": "pr_down90_roll90",
+      "mode": "pitch_roll",
+      "policy": "off_in_pitch",
+      "med_mm": 0.14,
+      "p95_mm": 0.903,
+      "max_mm": 1.303,
+      "conv_lt_1mm": 19,
+      "deadlocks": 0
+    },
+    {
+      "set": "pr_down90_roll90",
+      "mode": "pitch_roll",
+      "policy": "wrist_roll_in_pitch",
+      "med_mm": 0.14,
+      "p95_mm": 0.903,
+      "max_mm": 1.303,
+      "conv_lt_1mm": 19,
+      "deadlocks": 0
+    }
+  ],
+  "s5_arming": [
+    {
+      "mode": "pitch",
+      "policy": "default",
+      "peak_sec_dps": 12.0,
+      "end_sec_dps": 4.479,
+      "settle_s": null,
+      "ee_exc_mm": 1.268,
+      "ori_exc_deg": 8.955,
+      "final_wr_deg": 0.165
+    },
+    {
+      "mode": "pitch",
+      "policy": "off_in_pitch",
+      "peak_sec_dps": 0.0,
+      "end_sec_dps": 0.001,
+      "settle_s": 0.0,
+      "ee_exc_mm": 1.268,
+      "ori_exc_deg": 0.642,
+      "final_wr_deg": 1.578
+    },
+    {
+      "mode": "pitch",
+      "policy": "wrist_roll_in_pitch",
+      "peak_sec_dps": 4.88,
+      "end_sec_dps": 0.0,
+      "settle_s": 0.73,
+      "ee_exc_mm": 1.268,
+      "ori_exc_deg": 1.127,
+      "final_wr_deg": 0.0
+    },
+    {
+      "mode": "pitch_roll",
+      "policy": "default",
+      "peak_sec_dps": 12.0,
+      "end_sec_dps": 4.48,
+      "settle_s": null,
+      "ee_exc_mm": 1.268,
+      "ori_exc_deg": 8.939,
+      "final_wr_deg": 1.721
+    },
+    {
+      "mode": "pitch_roll",
+      "policy": "off_in_pitch",
+      "peak_sec_dps": 0.06,
+      "end_sec_dps": 0.06,
+      "settle_s": 0.0,
+      "ee_exc_mm": 1.268,
+      "ori_exc_deg": 0.626,
+      "final_wr_deg": 1.569
+    },
+    {
+      "mode": "pitch_roll",
+      "policy": "wrist_roll_in_pitch",
+      "peak_sec_dps": 0.06,
+      "end_sec_dps": 0.06,
+      "settle_s": 0.0,
+      "ee_exc_mm": 1.268,
+      "ori_exc_deg": 0.626,
+      "final_wr_deg": 1.569
+    }
+  ]
+}

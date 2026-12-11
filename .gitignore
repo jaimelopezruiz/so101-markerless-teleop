@@ -31,6 +31,12 @@ outputs/
 # is curated for README/DEVLOG; this subdir is re-emittable output.
 docs/media/tests/
 
+# Raw hand-probe v2 capture sessions (~20-30 MB each); commit summaries/analysis only (D8.9).
+docs/media/hand_probe/session_*/
+
+# Regenerable per-config scenario caches from experiments/orientation_budget/scenarios.py (440 JSONs).
+experiments/orientation_budget/results/s*/
+
 # Dated pre-edit backups made by agents (file.bak-YYYY-MM-DD)
 *.bak-*
 
