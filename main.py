@@ -29,6 +29,14 @@ from lerobot_teleoperator_markerless import MarkerlessTeleop, MarkerlessTeleopCo
 PORT = "COM3"                 # find with lerobot's find_port utility
 ROBOT_ID = "jlo"              # must match the id set when calibrating the arm
 CAMERA_INDEX = 0
+# lerobot safety clamp: per joint, each sent goal is limited to within this many
+# degrees of the PRESENT position read from the servo. Rationale (from the old
+# standalone main.py): folding is the largest reconfiguration (~44 deg of elbow
+# travel), so too small a cap makes it creep over many frames; at 10 deg it folds
+# in ~5 frames while still bounding a runaway jump (perception glitch, IK basin
+# jump). Raise toward 20 for snappier folds, or None to remove the cap.
+# Under the velocity law the clamp fires when the servos lag the command on large
+# moves, not because of a jump; see docs/research/servo-tracking-lag.md.
 MAX_RELATIVE_TARGET = 10.0    # float! an int raises TypeError inside lerobot
 DT = 1 / 30                   # control tick; must match MarkerlessTeleopConfig.nominal_fps
 STARTUP_STEP_DEG = 5.0

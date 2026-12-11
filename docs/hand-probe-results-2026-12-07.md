@@ -33,3 +33,20 @@ Palm length collapses under pitch and palm width under roll, so either metric al
 3. `hand_depth_fit.py` labels the pooled between-capture spread `wrist_rms`; rename or add a within-capture jitter column.
 
 Fixed 2026-12-07 (code only, see `agent-reports/2026-12-07-hand-probe-fixes.md`): (1) the across-palm sign per handedness was swapped in `palm_frame_angles_deg`; roll now reads 0 for a palm facing the camera, and the stored roll values map to the corrected ones by adding 180 deg (flat captures +8 to +14 deg, `tilt_r75` +50.5 deg). Pitch is unchanged. Re-capture `tilt_r45`, `tilt_r75` and one flat capture on hardware to confirm. (3) `wrist_rms` is now `wrist_2d_between_capture_spread_px`, next to a new `wrist_2d_within_capture_jitter_px`. The committed outputs in `docs/media/hand_probe/` were not regenerated.
+
+## Roll re-check after the fix (2026-12-11)
+
+Same setup, 50 cm, right hand, fixed `palm_frame_angles_deg`. Captures in `docs/media/hand_probe/captures/` dated 20261211.
+
+| capture | roll mean (SD) | pitch mean | note |
+|---|---|---|---|
+| roll_detected_low | 1.9 (0.3) | 22.5 | lowest roll Jaime could reach; needed about 22 deg of pitch |
+| flat_recheck | 13.3 (0.7) | 12.0 | palm visually flat, facing the camera |
+| tilt_r45 | 45.3 (0.6) | 13.7 | twisted until the overlay read about 45 |
+| tilt_r75 | 72.3 (0.7) | 4.7 | twisted until the overlay read about 75 |
+
+Reading:
+- The fix is right in sign and scale: twisting the thumb side away raises roll, and the steps from flat (+32, +59 deg) follow the twist. Per-capture noise is under 1 deg.
+- A palm that looks flat reads about 10 to 13 deg, not 0. This is consistent across all 16 flat captures on 2026-12-07 (corrected: 8.0 to 14.3 deg) and 2026-12-11. It is not explained by the hand's sideways position in the image (flat captures from 47 px left to 90 px right of centre vary by only a few degrees, less than the off-axis viewing angle would predict). Likely causes, UNVERIFIED: the palm landmarks (wrist, index, middle and pinky knuckles) do not lie in one plane (the knuckles arch), and MediaPipe's 3D landmarks are learned, not measured.
+- Roll and pitch are coupled in this Z-X-Y decomposition: reaching roll about 2 deg took about 22 deg of pitch (the T7 brief saw a 32 deg pitch move roll by about 14 deg).
+- Consequence for T7: absolute roll from this pipeline carries an offset of about 10 deg for this user and camera. A relative mapping (latched at clutch engage) cancels it; an absolute mapping needs a per-session zero calibration.

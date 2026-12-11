@@ -13,6 +13,10 @@ Updated 2026-12-07.
 - The whole-arm pose pipeline stays as a separate branch/source; the hand source is added alongside it.
 - Research first, then Jaime decides depth method and mapping. No mapping code before that.
 
+- Hand-probe roll sign convention (image-based vs per-hand anatomical): decided later, in T7 (Jaime, 2026-12-11). Rationale: with right-hand-only teleop both conventions give identical numbers.
+- Hand-probe fit tool reports within-capture and between-capture spread for depth, roll and pitch, as for wrist jitter (Jaime, 2026-12-11). Rationale: pooled SDs mix hand re-placement into what reads as noise.
+- Absolute palm roll carries an offset of about 10 to 13 deg for a visually flat palm (2026-12-11 re-check, `docs/hand-probe-results-2026-12-07.md`); input to the T7 absolute vs relative mapping decision (fact, not a decision).
+
 ## RDC coursework on the real arm
 - Side project: yes in principle. Jaime does the coursework himself over Christmas; agents never touch the coursework. Evaluating the effort to take it to hardware comes later.
 
@@ -46,7 +50,7 @@ D2.4. Cap scripts use the change_to_change estimator.
 Rationale: it cancels the 2x hold-then-step inflation that per_tick shows on camera-cadence data, agrees with observed_state within about 10% on c6, and coincides with the other estimators on 30 Hz leader-follower data.
 
 D3.1. dt_max_factor 3.0 -> 2.0, and validate kp * dt_max < 2. Do not enforce v_max * dt_max against max_relative_target.
-Rationale: with set C, a 0.1 s tick could step elbow 12.7 deg and lift 12.0 deg, above lerobot's 10 deg max_relative_target, which clips silently so the computed and executed actions differ. At 2.0 the worst step is 8.4 deg (elbow) and 8.0 deg (lift). Accepted cost: ticks of 67 to 100 ms become stalls (velocity reset, re-ramp). Check the stall count (_tel_over) in the hardware A/B and revisit if stalls are frequent. Hardware check 2026-12-07 (teleop_live, velocity law, set C): `over 67 ms: 0` in every 2 s telemetry window (dt median 33.8 ms, range 33.4 to 34.1), so 2.0 stands. The kp check is the explicit-Euler stability bound (currently 1.0) and uses only teleop-side values. Enforcing against max_relative_target rejected: the teleop cannot see the robot's setting, so it would have to be configured twice.
+Rationale: with set C, a 0.1 s tick could step elbow 12.7 deg and lift 12.0 deg, above lerobot's 10 deg max_relative_target, which clips silently so the computed and executed actions differ. At 2.0 the worst step is 8.4 deg (elbow) and 8.0 deg (lift). Accepted cost: ticks of 67 to 100 ms become stalls (velocity reset, re-ramp). Check the stall count (_tel_over) in the hardware A/B and revisit if stalls are frequent. Hardware check 2026-12-07 (teleop_live, velocity law, set C): `over 67 ms: 0` in every 2 s telemetry window (dt median 33.8 ms, range 33.4 to 34.1), so 2.0 stands. The kp check is the explicit-Euler stability bound (kp * dt_max = 10 x 2/30 = 0.67 at the defaults; 1.0 under the old factor 3.0) and uses only teleop-side values. Enforcing against max_relative_target rejected: the teleop cannot see the robot's setting, so it would have to be configured twice.
 
 D3.2. Reset the one-euro filter state (prev_filtered, prev_time) on reconnect, alongside reset_to_park().
 Rationale: a reconnect should be a clean start, and every other piece of teleop state is already reset there. Today's effect is small (the first update after a gap is close to pass-through).

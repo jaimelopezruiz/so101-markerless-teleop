@@ -25,8 +25,7 @@ so101-markerless-teleop/
 ├── perception/
 │   ├── pose_detector.py     # PoseDetector: the sole MediaPipe home
 │   ├── perception_thread.py # background publisher, latest Snapshot, no cv2 GUI
-│   ├── image_mapping.py     # still-image demo
-│   └── video_mapping.py     # landmark_stream() generator, yields (shoulder, wrist, key)
+│   └── image_mapping.py     # still-image demo
 ├── lerobot_teleoperator_markerless/
 │   ├── config.py      # MarkerlessTeleopConfig, registers --teleop.type=markerless
 │   └── markerless.py  # MarkerlessTeleop, the lerobot Teleoperator plugin
@@ -127,7 +126,6 @@ period, which is the evidence that perception and control really are decoupled.
 Perception only, no arm needed:
 
 ```sh
-python -m perception.video_mapping        # camera window with the mapping overlay
 python -m perception.perception_thread    # threaded publisher, producer/consumer rates
 ```
 

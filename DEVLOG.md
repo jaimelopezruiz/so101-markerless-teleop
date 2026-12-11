@@ -24,6 +24,7 @@ Development log for markerless teleoperation project using LeRobot's SO-101 arm.
 - [Entry 8: Video Loop Integration](#entry-8---video-loop-integration)
 - [Entry 9: Hardware Bring-up](#entry-9---hardware-bring-up)
 - [Entry 10: LeRobot Record Integration](#entry-10---lerobot-record-integration)
+- [Entry 11: Velocity-Level IK](#entry-11---velocity-level-ik)
 
 ----
 
@@ -591,3 +592,84 @@ Two things in that dataset look wrong and are not. `shoulder_pan` and `wrist_rol
 - **Fixed-rate control and velocity-level IK.** The commanded position only changes when perception delivers, at roughly 15 to 25 Hz and irregularly, so the action stream is hold, hold, step, hold. Pacing the loop does not fix that; integrating toward the latest target every tick does. That is the next piece of work.
 - **Gripper channel.** Needed before any manipulation demo, and it is the one obviously empty column in the recorded data.
 - **Depth.** Still the missing axis, and still the largest single fidelity gain available.
+
+----
+
+## Entry 11 - Velocity-Level IK
+
+### Goal
+Make the commanded joint stream continuous. Entry 10 ended on hold, hold, step, hold: the position path solves IK to convergence once per new perception frame and holds that answer until the next one. On c6, once the parked prefix is excluded, 45.6% of ticks are holds and new commands land every 2 ticks, about 15 Hz. Pacing was never the problem, since `lerobot-record` already runs a correct fixed-rate loop, so T2 shrank to measured-dt plumbing and folded in as V2. T3 is the fix: integrate a bounded joint velocity toward the latest target on every control tick, new frame or not.
+
+### Approach
+One damped least-squares step per tick, used as a velocity instead of iterated to convergence (`bridge/bridge.py::RobotArm.velocity_step`):
+
+```
+qd_task = J+ . R_sb^T . Kp (p_des - p)        position-only rows, body frame
+qd_null = N . k0 (theta_pref - theta)
+(1) qd_task *= s_task   one scalar so that |qd_task_i| <= v_max_i - null_cap
+(2) qd_null *= s_null   one scalar so that ||qd_null||_2 <= null_cap
+(3) qd_cmd = qd_task + qd_null
+(4) qd = qd_prev + s_acc (qd_cmd - qd_prev), one scalar, |s_acc dqd_i| <= (v_max_i / ramp) dt
+theta += qd dt, then the joint-limit step
+```
+
+**Gains become rates.** In `IKinBodyDLS`, `k0 = 0.3` is a fraction of the error per iteration. Multiplied by dt it silently becomes 0.3/s, a 3.3 s time constant. Both gains are now in 1/s: Kp = 10/s, k0 = 3/s, with a 12 deg/s null cap, a 0.12 s acceleration ramp and `λ = 0.01`. All sit inside PLAN's ranges and none is tuned on hardware yet.
+
+**Limiters scale the whole vector.** A per-joint clip changes the direction of the velocity: it pushes the null term out of null(J), which drags the end-effector, and bends the task term off the straight line to the target. So each limiter is one scalar, and the task and null terms are scaled separately before summing, which keeps a large posture demand at arming from throttling my motion. On the first tick out of PARK, uniform scaling keeps the task direction exactly (cos = 1.0), where a per-joint clip would give 0.8559 with the original caps and 0.9652 with the current ones. Joint position limits are the one exception (D1).
+
+**The null cap comes from the arming transient.** At PARK, `‖N·(θ_pref − θ_park)‖` is 1.556 rad, so a naive k0 = 2/s would start the lift at 146 deg/s the moment the gate arms, exactly when the arm should sit still. Capping the null term turns that into a slow settle, about 9 s at 12 deg/s in simulation against PLAN's estimate of about 5 s.
+
+### Implementation notes
+V0 to V2 went in at the end of August, V3 onward in December, each commit leaving the pipeline runnable.
+
+- **V0** (`2c6aaf5`): the seeded oracle described in the Entry 6 update.
+- **V1** (`d2e5bfe`). `dls_operator` returns the damped pseudo-inverse and projector `(J_pinv, N)` with no gains or integration, so `IKinBodyDLS` and the velocity law share the linear algebra without sharing a control law. Bit-identical across all 2000 solves.
+- **V2** (`512c77a`). `get_action()` measures dt between calls, and a `[rate]` line separates control rate from new-frame rate. Against a stubbed 20 Hz camera at 30 Hz control: dt median 33.68 ms against 33.33 nominal, 60 fresh and 30 stale of 90 ticks.
+- **V3** (`b197fd5`, `experiments/c6_velocity_caps.py`). Per-tick velocity on c6 is inflated about 2x by the disease itself, so the script reports four estimators. `change_to_change` (displacement between action changes over the time between them) agrees with `observation.state` within 1 to 6% at p95. Its p95 x 1.2 gave set A: (30.0, 84.3, 43.4, 63.6, 30.0) deg/s, with 30 deg/s placeholders on pan and roll because c6 never moves them.
+- **V4** (`b197fd5`). `velocity_step` sits behind a `control_law: position|velocity` flag, default `position`, so rollback is one flag. Once armed, velocity mode steps every tick. `theta_prev` doubles as the integrator state, so `to_action(theta_prev)` stays the single source of the command on both paths. A tick whose dt is missing, non-finite or above `dt_max` does not integrate. Position mode is bit-identical to the pre-V4 code over 240 simulated ticks.
+- **Review fixes.** A code review before the hardware run found two real bugs and no blocker: `dt = NaN` slipped past the `dt <= 0 or dt > dt_max` test and wrote NaN into `theta_prev`, and a negative `accel_ramp_s` gave a scale of -36.4x. `validate_velocity_params` now rejects bad parameters and non-finite dt takes the stall path. The review also found 539 parked frames at the start of c6 episode 0. Excluding them drops holds from 55.4% to 45.6%, and the 2100 deg/s maximum first read as a basin jump was the arming snap. The caps did not move.
+- **V5** (`64f40bc`). `main.py` is the single live harness on `MarkerlessTeleop`, with `--control-law`, `--port` and `--camera-index` (defaults COM3 and camera 0). `tests/teleop_live.py` is merged in and deleted, and the old standalone loop ('c' to calibrate, position law only) is retired.
+
+### The damped projector leaks
+`N` built on the damped inverse is not idempotent (`max|N@N − N| = 0.248`), so posture motion leaks into the end-effector. The bound that holds is `‖Jt·N·y‖ ≤ (λ/2)·‖y‖`, with `y` the posture vector before projection (`qd_null = N·y`), hit at ratio 1.000 and never exceeded over 16,000 sampled configurations. PLAN first wrote it relative to the projected vector, which does not hold (ratio to `‖N·y‖` up to 0.43 at neutral), so the 7.78 mm excursion figure built on it needs re-deriving. Measured with the task loop closed, the arming settle moves the end-effector 0.076 to 0.177 mm. With Kp = 0 it drifts 31.8 mm in 40 s, so the task loop is what holds it still.
+
+### Decisions
+Made on 2026-12-07.
+
+- **Stalled tick.** A tick that does not integrate zeroes the joint velocity and the arm re-ramps from rest.
+- **D1, joint limits: clip stays the baseline.** Offline, on the 20-target sweep from PARK, clip reached 20/20. Folding the limits into the uniform box scale, and Saturation in the Null Space (SNS, Flacco, De Luca and Khatib, IROS 2012), both reached 16/20 and deadlocked on the four +80 deg targets, whose straight chords cross the unreachable hole near the shoulder. Where SNS did arrive it was faster and straighter (worst detour 22.4 mm against clip's 118.2). I kept clip because it never deadlocks and already exists, and because SNS needs spare degrees of freedom: with orientation rows for hand teleop the task becomes 5-D on 5 joints and SNS degrades to uniform scaling, which deadlocks. The cost is that clip breaks the scaling rule on ticks where a limit is active.
+- **D2, caps: set C,** `(79.1, 120.2, 126.6, 63.6, 44.3)` deg/s (pan, lift, elbow, wrist_flex, wrist_roll): `change_to_change` p95 x 1.2 of the maximum across c6 and three public leader-follower datasets. I suspected c6 was slower than the arm and other operators can go, and the elbow showed it: set A's 43.4 deg/s left 31 deg/s for the task after the 12 deg/s null reserve, and uniform scaling held the whole arm to that. Pan and roll take set C's values because the hand source is meant to drive every joint. The ramp stays 0.12 s, so a_max scales with the caps. The cost is a faster lunge on a perception glitch, with `max_relative_target` as the backstop.
+- **D3, stall threshold.** `dt_max_factor` went from 3.0 to 2.0, plus a `kp * dt_max < 2` check (the explicit-Euler stability bound). With set C a 0.1 s tick could step the elbow 12.7 deg, above lerobot's 10 deg `max_relative_target`, which clips silently. At 2.0 the worst step is 8.4 deg. The one-euro filter also resets on reconnect now.
+- **D4, `THETALIST_PARK` unchanged.** Five limp-rest captures differ from it by at most 3.8 deg.
+- **D5, one live harness.** README and CLAUDE.md already named `main.py` as the entry point, one orchestrator matches the `lerobot-record` path, and the standalone loop duplicated the plugin path.
+
+### Verification
+**Offline.** `tests/test_velocity.py` on a simulated clock and camera, set A with `dt_max_factor` 3.0 against set C with 2.0. The three cadence cases are a 20 Hz camera on a 0.25 Hz reach, 15 Hz on 0.25 Hz, and 20 Hz on 0.125 Hz, each after a 1.5 s hold.
+
+| Check | Set A | Set C |
+|---|---:|---:|
+| PARK to r = 0.30 m, time to < 1 mm | 3.33 s | 2.23 s |
+| 20-target sweep, worst final error | 0.392 mm | 0.392 mm |
+| Sweep targets touching a joint limit | 11 of 20 | 14 of 20 |
+| Jerk RMS ratio, position / velocity law | 8.9 / 8.3 / 7.7x | 6.0 / 5.6 / 5.7x |
+| EE-to-target RMS, velocity law | 43.9 / 45.1 / 23.2 mm | 36.2 / 37.0 / 16.7 mm |
+| EE-to-target RMS, position law | 17.1 / 18.2 / 10.0 mm | unchanged |
+| Hold ticks, position / velocity law | 32.1 to 49.8% / 0.0% | unchanged |
+
+Set C tracks closer and is less smooth than set A, and still five to six times smoother than the position law. Lag is the price of the velocity law in every case. Part of it is the short hold: the simulated operator starts moving while the arm is still folded at the elbow limit, and the clip bends the path. After a 12 s hold the gap shrinks to 26.8 against 17.0 mm. The full offline suite passes.
+
+**Hardware, 2026-12-07.** The first velocity run, on set A, was very smooth with a top speed a bit slow. That evening I ran an A/B on set C, still through `tests.teleop_live`:
+- Velocity law: very smooth, still slightly slow. Control 29.5 to 29.6 Hz, new frames 12.8 to 16.3 Hz, dt median 33.8 ms, and `over 67 ms: 0` in every 2 s telemetry window, so `dt_max_factor` 2.0 stands.
+- Position law: usable, but visibly jerkier and the motors louder, especially on large moves.
+
+**V5, 2026-12-11.** The hardware check of the merged `main.py` passed (calibration, ramp to PARK, gate, both control laws, 'q' and Ctrl+C exits), and V5 went in as `64f40bc`.
+
+**Open finding: the command leads the servos.** On large velocity-law moves the command ran ahead of the servos' present position by up to about 19 deg on the elbow and 22 deg on the lift, so `max_relative_target = 10`, which clamps the goal relative to the present position, fired repeatedly. The commanded speeds were about 50 to 70 deg/s, under the caps, so the lag is on the servo side, at the P = 16 that lerobot's `configure()` writes on every connect. This is a likely cause of the slightly slow feel. It matters for data too: lerobot 0.5.1's `lerobot_record.py` saves the unclipped teleop action, not the `_sent_action` that `send_action` returns, so on those moves the recorded action differs from what the arm executed. A brief, `docs/research/servo-tracking-lag.md`, proposes a mechanism (the clamp plus P = 16 limiting how fast a joint lifting against gravity can follow), but it is a model, and with the A/B unlogged nothing validates it yet.
+
+### Open questions
+- **Command leading the servos.** Candidate fixes: higher servo P, lower caps, a limit on how far the command may lead the measured position, feedforward, or recording `_sent_action`. Not urgent; I decide from the brief.
+- **Gains and the null settle.** Kp, k0 and the null cap are untuned, and reaching during the 9 s settle after arming is the worst simulated case.
+- **Default `control_law`.** Still `position`.
+- **Two readings of PLAN.** Task error as `p_des - p` or the linear part of `MatrixLog6`; null cap as a 2-norm or per joint. The first of each is implemented.
+- **Revisit D1** after the IK orientation decisions. Under task priority, with orientation in the null space, the position task keeps 2 spare DOF for SNS, so D1's rationale needs rewording.
+- **Matched recording pair for T6**, one dataset per control law.
