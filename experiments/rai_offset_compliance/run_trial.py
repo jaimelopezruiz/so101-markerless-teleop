@@ -63,7 +63,7 @@ def make_robot(args, cfg, contact_xyz, clock):
 
 
 def connect_and_hold(robot):
-    """Same connect call as tests/joint_check.py and tests/teleop_live.py. lerobot's
+    """Same connect call as tests/joint_check.py and main.py. lerobot's
     configure() runs inside connect (torque off, P=16/I=0/D=32, torque on). Immediately
     command the present position so the servos hold where they are."""
     robot.connect(calibrate=False)
@@ -258,7 +258,7 @@ def _ramp_timed(robot, target: dict, cfg: ExperimentConfig, clock, tol_deg: floa
 
 def ramp_to(robot, target: dict, cfg: ExperimentConfig, clock, tol_deg: float, max_steps: int = 600,
             monitor: SafetyMonitor | None = None) -> float:
-    """Closed-loop synchronised ramp (same policy as main.py / tests/teleop_live.py).
+    """Closed-loop synchronised ramp (same policy as main.py).
     Runs the trial's current / temperature / tracking-error checks every step (SafetyAbort on a trip)
     and gives up early (returns the remaining gap) when the gap stops shrinking for cfg.ramp_stall_s."""
     mon = monitor or SafetyMonitor(cfg)

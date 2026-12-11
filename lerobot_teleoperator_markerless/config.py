@@ -35,7 +35,7 @@ class MarkerlessTeleopConfig(TeleoperatorConfig):
     # that rate is NOT the camera rate. The velocity controller integrates against
     # this measured dt rather than an assumed 1/fps.
     # Expected control rate, from whatever drives get_action (lerobot-record's
-    # --dataset.fps, or DT in tests/teleop_live.py).
+    # --dataset.fps, or DT in main.py).
     nominal_fps: float = 30.0
     # A tick whose measured dt exceeds this multiple of nominal is a
     # discontinuity (first tick, a pause, a hiccup), not a control interval:

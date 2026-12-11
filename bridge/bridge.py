@@ -264,7 +264,7 @@ class RobotArm:
         """Accumulates one arm-extension sample (|shoulder->wrist| in the x-y plane).
         Once n_samples are collected, sets arm_length to their median (robust to the
         odd bad landmark frame) and returns True; otherwise returns False. The caller
-        keeps feeding frames until it returns True (see main.py)."""
+        keeps feeding frames until it returns True (see MarkerlessTeleop.calibrate)."""
         self._calib_buf.append(np.linalg.norm([wrist.x - shoulder.x, wrist.y - shoulder.y]))
         if len(self._calib_buf) >= n_samples:
             self.arm_length = float(np.median(self._calib_buf))
@@ -330,8 +330,8 @@ class RobotArm:
         return IK_result
 
     def step(self, shoulder: object, wrist: object):
-        """map_target + solve in one call. Kept for callers (main.py, the offline
-        tests) that don't need C4's per-tick ready-pose gate."""
+        """map_target + solve in one call. Kept only as the offline API for
+        tests/test_bridge.py, which doesn't need C4's per-tick ready-pose gate."""
         x, z = self.map_target(shoulder, wrist)
         return self.solve(x, z)
 

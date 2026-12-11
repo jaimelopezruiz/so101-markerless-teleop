@@ -19,7 +19,7 @@ https://docs.waveshare.com/Memory_Map_Explanation/ST_Servo_Memory_Map_Explanatio
   (`config_so_follower.py:24-42`). `id` comes from `RobotConfig`.
 - `connect(calibrate=True)` (`so_follower.py:88-105`): `bus.connect()`, optional `calibrate()`, cameras,
   then **`self.configure()`**. The repo's scripts call `connect(calibrate=False)` (tests/joint_check.py,
-  tests/teleop_live.py), which skips calibration and loads the file calibration for `id` at construction.
+  main.py), which skips calibration and loads the file calibration for `id` at construction.
 - Calibration file: `<HF_LEROBOT_CALIBRATION>/robots/so_follower/<id>.json`
   (`robots/robot.py:49-55`, `utils/constants.py:73-75`; default root `~/.cache/huggingface/lerobot/calibration`).
 - Motors: ids 1-6 `sts3215`, joints shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll in

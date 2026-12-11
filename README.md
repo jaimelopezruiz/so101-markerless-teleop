@@ -11,7 +11,7 @@ from-scratch inverse kinematics → joint commands. No wearables, no markers. Se
 so101-markerless-teleop/
 ├── README.md
 ├── DEVLOG.md
-├── main.py            # standalone orchestrator: camera loop, calibration key, ramps
+├── main.py            # live harness: MarkerlessTeleop -> SO101Follower, ramps, gate overlay
 ├── pyproject.toml     # editable install; the distribution name is load-bearing (see below)
 ├── requirements.txt
 ├── bridge/
@@ -39,7 +39,6 @@ so101-markerless-teleop/
     ├── test_jacobian.py   # Jacobian vs numerical differentiation
     ├── test_ik.py         # IK round-trip, singularity, convergence radius
     ├── test_bridge.py     # RobotArm: calibration + radial mapping
-    ├── teleop_live.py     # hardware: MarkerlessTeleop -> SO101Follower, with gate overlay
     ├── joint_check.py     # hardware: per-joint sign/offset verification
     └── lerobot_tests.py   # hardware: raw observation stream
 ```
@@ -90,26 +89,28 @@ pip install --force-reinstall --no-deps "opencv-contrib-python==4.13.0.92"
 
 ## Running
 
-Two orchestrators sit on the same core. Both need a webcam and the arm.
+Both run paths go through the same `MarkerlessTeleop` plugin, with perception on
+a background thread. Both need a webcam and the arm.
 
-**Standalone loop.** Owns its own camera window, calibration keypress, and the
-startup/stow ramps, and drives the arm directly:
+**Live harness.** `main.py` stands in for the record loop: it connects the arm,
+ramps it to its parked pose before teleop and again on exit, and shows the
+camera view with the ready-pose overlay:
 
 ```sh
-python main.py
+python main.py [--control-law velocity] [--port COMx] [--camera-index N]
 ```
 
-Press `c` with your **right** arm extended forward to calibrate, then move your
-arm to drive the solver. Press `q` or close the window to stop.
+Defaults are the position control law, `COM3` and camera 0
+(`python -m tests.camera_probe` shows which index is which). At startup the
+terminal asks you to extend your **right** arm towards the front (facing
+perpendicularly to the camera) and press ENTER; it then measures your arm length
+and waits for the ready pose.
+Press `q` in the window, or Ctrl+C, to stop.
 
-**lerobot plugin.** Perception runs on a background thread and `lerobot-record`
-owns the hardware and the loop rate:
+**Record path.** `lerobot-record` owns the hardware and the loop rate and
+writes a LeRobotDataset:
 
 ```sh
-# standalone harness: get_action() -> send_action(), with the ready-pose overlay
-python -m tests.teleop_live
-
-# full record path, writes a LeRobotDataset
 lerobot-record --robot.type=so101_follower --robot.port=COM3 --robot.id=<id> \
   --robot.max_relative_target=10.0 \
   --robot.cameras="{ scene: {type: opencv, index_or_path: 2, width: 640, height: 480, fps: 30}}" \
@@ -117,7 +118,7 @@ lerobot-record --robot.type=so101_follower --robot.port=COM3 --robot.id=<id> \
   --dataset.repo_id=<user>/<name> --dataset.single_task="..." --dataset.push_to_hub=false
 ```
 
-On the plugin path the arm holds its parked pose until your mapped hand position
+On both paths the arm holds its parked pose until your mapped hand position
 reaches it (the ready-pose gate), which is what stops it lunging at handover.
 The terminal prints how far off you are and which way to move. Both paths log a
 throttled rate line: control rate, new-frame rate, and the measured control
@@ -141,9 +142,9 @@ python -m tests.test_ik         # IK round-trip, singularity, convergence radius
 python -m tests.test_bridge     # RobotArm calibration + radial mapping
 ```
 
-These four need **no camera and no robot**. `tests/teleop_live.py`,
-`tests/joint_check.py` and `tests/lerobot_tests.py` are hardware diagnostics and
-are not part of the offline suite.
+These four need **no camera and no robot**. `tests/joint_check.py` and
+`tests/lerobot_tests.py` are hardware diagnostics and are not part of the
+offline suite.
 
 `test_ik` is seeded and asserts a success-rate floor at each noise level. It
 takes ~30 s for its full sweep; `--iters 50` is enough while iterating. It also
