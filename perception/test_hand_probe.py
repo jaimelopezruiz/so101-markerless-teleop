@@ -26,18 +26,37 @@ Checks:
      - separates within-capture depth, roll and pitch jitter from between-capture
        re-placement offsets
      - skips non-distance labels cleanly and writes non-empty plots + summaries
+  5. Probe schema 2 (2026-12-11, D8.8):
+     - CSV round trip of all 21 image and 21 world landmarks through
+       make_row -> write_capture_csv -> csv.DictReader -> landmarks_from_row;
+       the 22 schema 1 columns stay first and in order
+     - every committed capture in docs/media/hand_probe/captures still loads in
+       hand_depth_fit.load_rows and experiments/t7_analysis/probe_io.py, and a
+       schema 2 CSV loads in both and does not change the fit
+     - hand_depth_fit on the committed captures still gives k = 5584.36 px*cm,
+       RMSE 2.39 cm (outputs to a temporary folder)
+     - capture label grammar (docs/hand-probe-protocol-v2.md): parsed fields,
+       and no protocol label except a bare distance parses as a distance
+  6. camera_calib: recovers fx, fy, cx, cy within 2 % from 15 synthetic
+     checkerboard views rendered with a known camera matrix; palm JSON.
 """
 from __future__ import annotations
 
+import csv
+import importlib.util
+import json
 import math
 from pathlib import Path
+import shutil
 import tempfile
 from types import SimpleNamespace
 
 import numpy as np
 
 from perception.hand_detector import (
+    HandDetection,
     HandDetector,
+    HandLandmark,
     INDEX_MCP,
     INDEX_TIP,
     MIDDLE_MCP,
@@ -46,14 +65,22 @@ from perception.hand_detector import (
     THUMB_TIP,
     WRIST,
 )
-from perception.hand_depth_fit import parse_distance_cm, run_fit
+from perception.hand_depth_fit import load_rows, parse_distance_cm, run_fit
 from perception.hand_probe import (
+    CSV_COLUMNS,
+    LEGACY_CSV_COLUMNS,
+    landmarks_from_row,
+    make_row,
     palm_frame_angles_deg,
+    parse_capture_label,
     palm_length_px,
     palm_width_px,
     pinch_ratio,
     write_capture_csv,
 )
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CAPTURE_DIR = REPO_ROOT / "docs" / "media" / "hand_probe" / "captures"
 
 
 def _rot_x(deg: float) -> np.ndarray:
@@ -418,6 +445,258 @@ def test_depth_angles_within_vs_between() -> None:
         )
 
 
+# ---------------------------------------------------------------------------
+# Probe schema 2 and camera calibration (2026-12-11, D8.8)
+# ---------------------------------------------------------------------------
+
+def _load_probe_io():
+    path = REPO_ROOT / "experiments" / "t7_analysis" / "probe_io.py"
+    spec = importlib.util.spec_from_file_location("probe_io_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _synthetic_hand(rng: np.random.Generator, handedness: str = "Right") -> HandDetection:
+    """A HandDetection with random but plausible landmarks: the palm points
+    come from the rotation fixture, the rest are random."""
+    wld_fixture = _make_world_hand(yaw_deg=5.0, pitch_deg=10.0, roll_deg=12.0, handedness=handedness)
+    img = tuple(HandLandmark(float(rng.uniform(0.2, 0.8)), float(rng.uniform(0.2, 0.8)),
+                             float(rng.normal(0.0, 0.03))) for _ in range(NUM_HAND_LANDMARKS))
+    wld = []
+    for i in range(NUM_HAND_LANDMARKS):
+        if i in (WRIST, INDEX_MCP, MIDDLE_MCP, PINKY_MCP):
+            p = wld_fixture[i]
+            wld.append(HandLandmark(p.x, p.y, p.z))
+        else:
+            wld.append(HandLandmark(*(float(v) for v in rng.normal(0.0, 0.05, 3))))
+    return HandDetection(img, tuple(wld), handedness, float(rng.uniform(0.9, 1.0)))
+
+
+def _schema2_rows(rng: np.random.Generator, n: int, width: int = 640, height: int = 480):
+    hands, rows = [], []
+    for i in range(n):
+        hand = _synthetic_hand(rng)
+        hands.append(hand)
+        rows.append(make_row(hand, width, height, timestamp_s=i / 30.0 + 1e-7 * i, frame_idx=i,
+                             wall_time_unix_s=1_765_000_000.0 + i / 30.0, session="test_session",
+                             camera_index=2, hand_idx=0, n_hands=1,
+                             cam_meta={"autofocus_get": 0.0, "focus_get": 0.0}))
+    return hands, rows
+
+
+def test_schema2_landmark_roundtrip() -> None:
+    assert CSV_COLUMNS[:len(LEGACY_CSV_COLUMNS)] == LEGACY_CSV_COLUMNS
+    assert len(LEGACY_CSV_COLUMNS) == 22
+    lm_cols = [c for c in CSV_COLUMNS if c.startswith("img") or c.startswith("world") and c[5:7].isdigit()]
+    assert len(lm_cols) == 2 * 21 * 3, len(lm_cols)
+    assert len(set(CSV_COLUMNS)) == len(CSV_COLUMNS)
+    # The committed schema 1 header equals the legacy column list.
+    with open(sorted(CAPTURE_DIR.glob("*.csv"))[0], newline="", encoding="utf-8") as fh:
+        old_header = next(csv.reader(fh))
+    assert old_header == LEGACY_CSV_COLUMNS, old_header
+
+    rng = np.random.default_rng(20261211)
+    w, h = 640, 480
+    hands, rows = _schema2_rows(rng, 40, w, h)
+    with tempfile.TemporaryDirectory(prefix="hand_probe_schema2_") as tmp:
+        path = write_capture_csv(Path(tmp), "tilt_p30_meas31_d50", rows)
+        with path.open(newline="", encoding="utf-8") as fh:
+            reader = csv.DictReader(fh)
+            header = reader.fieldnames
+            back = list(reader)
+    assert header == CSV_COLUMNS
+    assert len(back) == len(hands)
+    max_err_px = max_err_m = 0.0
+    for hand, row in zip(hands, back):
+        img, wld = landmarks_from_row(row)
+        img_true = np.array([[lm.x * w, lm.y * h, lm.z] for lm in hand.image_landmarks])
+        wld_true = np.array([[lm.x, lm.y, lm.z] for lm in hand.world_landmarks])
+        max_err_px = max(max_err_px, float(np.max(np.abs(img - img_true))))
+        max_err_m = max(max_err_m, float(np.max(np.abs(wld - wld_true))))
+        assert row["label"] == "tilt_p30_meas31_d50" and row["probe_schema"] == "2"
+        assert row["session"] == "test_session" and row["camera_index"] == "2"
+        assert abs(float(row["score"]) - hand.score) < 1e-12
+        # Legacy columns agree with the landmark columns they summarise.
+        assert abs(float(row["wrist_x_px"]) - img[WRIST, 0]) < 1e-9
+        assert abs(float(row["world_mid_mcp_z"]) - wld[MIDDLE_MCP, 2]) < 1e-12
+        r_back, p_back = palm_frame_angles_deg(
+            [SimpleNamespace(x=v[0], y=v[1], z=v[2]) for v in wld], handedness="Right")
+        assert abs(r_back - float(row["palm_roll_deg"])) < 1e-9 and abs(p_back - float(row["palm_pitch_deg"])) < 1e-9
+    assert max_err_px == 0.0 and max_err_m == 0.0, (max_err_px, max_err_m)
+    wall = [float(r["wall_time_unix_s"]) for r in back]
+    assert all(b > a for a, b in zip(wall, wall[1:]))
+    print(f"schema 2 landmark CSV round trip ok ({len(back)} rows, {len(CSV_COLUMNS)} columns, "
+          f"max error {max_err_px} px / {max_err_m} m)")
+
+
+def test_old_and_new_csvs_load() -> None:
+    probe_io = _load_probe_io()
+    old_paths = sorted(CAPTURE_DIR.glob("*.csv"))
+    assert len(old_paths) >= 23, len(old_paths)
+    for p in old_paths:
+        cap = probe_io.load_capture(p)
+        assert cap["n"] > 0 and cap["palm_len_px"].size == cap["n"], p.name
+    rows_old, skipped_old = load_rows(old_paths)
+    assert len(rows_old) > 0
+
+    rng = np.random.default_rng(7)
+    _, rows = _schema2_rows(rng, 30)
+    with tempfile.TemporaryDirectory(prefix="hand_probe_mixed_") as tmp:
+        mixed = Path(tmp) / "captures"
+        mixed.mkdir()
+        for p in old_paths:
+            shutil.copy2(p, mixed / p.name)
+        new_label = write_capture_csv(mixed, "pinch_trans_fast_d50", rows)
+        new_dist = write_capture_csv(Path(tmp) / "dist", "50", rows)
+        # probe_io reads both schemas; load_all on the mixed folder works.
+        caps = probe_io.load_all(mixed)
+        assert len(caps) == len(old_paths) + 1
+        cap_new = probe_io.load_capture(new_label)
+        assert cap_new["n"] == 30 and cap_new["distance_cm"] is None
+        assert np.all(np.isfinite(cap_new["world_len_m"]))
+        # hand_depth_fit skips the labelled schema 2 file and keeps the same rows.
+        rows_mixed, skipped_mixed = load_rows(sorted(mixed.glob("*.csv")))
+        assert len(rows_mixed) == len(rows_old) and skipped_mixed == skipped_old + 30
+        s_old = run_fit([CAPTURE_DIR], out_dir=Path(tmp) / "fit_old", plots=False)
+        s_mixed = run_fit([mixed], out_dir=Path(tmp) / "fit_mixed", plots=False)
+        assert s_old["k_px_cm"] == s_mixed["k_px_cm"]
+        # A schema 2 file with a distance label is read as a distance capture.
+        rows_d, _ = load_rows([new_dist])
+        assert len(rows_d) == 30 and rows_d[0]["distance_cm"] == 50.0
+        assert probe_io.load_capture(new_dist)["distance_cm"] == 50.0
+    print(f"old CSVs load ({len(old_paths)} files, probe_io and hand_depth_fit); "
+          f"schema 2 CSVs load and leave the fit unchanged")
+
+
+def test_depth_fit_existing_captures() -> None:
+    with tempfile.TemporaryDirectory(prefix="hand_probe_regress_") as tmp:
+        s = run_fit([CAPTURE_DIR], out_dir=Path(tmp), plots=False)
+    k, rmse = s["k_px_cm"], s["overall_rmse_cm"]
+    assert f"{k:.2f}" == "5584.36", k
+    assert f"{rmse:.2f}" == "2.39", rmse
+    print(f"depth fit on committed captures unchanged: k = {k:.2f} px*cm, RMSE {rmse:.2f} cm, "
+          f"{s['n_total_frames']} frames")
+
+
+# Labels used in docs/hand-probe-protocol-v2.md (keep in step with the doc).
+V2_PROTOCOL_LABELS = [
+    "tilt_p0_meas0_d50", "tilt_p15_meas14_d50", "tilt_p30_meas31_d50", "tilt_p45_meas44.5_d50",
+    "tilt_p-15_meas-16_d50", "tilt_r0_meas0_horiz_d50", "tilt_r30_meas29_horiz_d50",
+    "tilt_r75_meas73_horiz_d50", "tilt_p30_r30_measp29_measx14_d50",
+    "pinch_open_d50", "pinch_closed_d50", "pinch_trans_slow_d50", "pinch_trans_med_d30",
+    "pinch_trans_fast_d75_rep2", "pinch_partial_gap20_d50",
+    "move_depthstep_from40_to60_slow", "move_depthstep_from60_to40_fast",
+    "move_lateral_d50_med", "flat_ref_d50",
+]
+
+
+def test_label_grammar() -> None:
+    probe_io = _load_probe_io()
+    for lab in V2_PROTOCOL_LABELS:
+        assert parse_distance_cm(lab) is None, lab
+        assert probe_io._DIST.match(lab) is None, lab
+        assert parse_capture_label(lab)["kind"] in ("tilt", "pinch", "move", "flat"), lab
+    for lab in ("50", "75 cm", "30cm"):
+        d = parse_capture_label(lab)
+        assert d["kind"] == "distance" and d["distance_cm"] == parse_distance_cm(lab), lab
+
+    d = parse_capture_label("tilt_p30_meas31")
+    assert d["kind"] == "tilt" and d["pitch_target_deg"] == 30.0 and d["pitch_meas_deg"] == 31.0
+    assert "roll_meas_deg" not in d and "distance_cm" not in d
+    d = parse_capture_label("tilt_r75_meas73_horiz_d50")
+    assert d["roll_target_deg"] == 75.0 and d["roll_meas_deg"] == 73.0
+    assert d["distance_cm"] == 50.0 and d["tags"] == ["horiz"]
+    d = parse_capture_label("tilt_p-15_meas-16_d50")
+    assert d["pitch_target_deg"] == -15.0 and d["pitch_meas_deg"] == -16.0
+    d = parse_capture_label("tilt_p30_r30_measp29_measx14_d50")
+    assert (d["pitch_target_deg"], d["roll_target_deg"], d["pitch_meas_deg"], d["across_meas_deg"]) == (30, 30, 29, 14)
+    assert "roll_meas_deg" not in d
+    d = parse_capture_label("tilt_p45_meas44.5_d50")
+    assert d["pitch_meas_deg"] == 44.5
+    d = parse_capture_label("pinch_trans_fast_d75_rep2")
+    assert d["kind"] == "pinch" and d["speed"] == "fast" and d["distance_cm"] == 75.0
+    assert d["rep"] == 2 and d["tags"] == ["trans"]
+    d = parse_capture_label("pinch_partial_gap20_d50")
+    assert d["gap_mm"] == 20.0 and d["tags"] == ["partial"]
+    d = parse_capture_label("move_depthstep_from40_to60_slow")
+    assert d["from_cm"] == 40.0 and d["to_cm"] == 60.0 and d["speed"] == "slow" and d["tags"] == ["depthstep"]
+    # Schema 1 labels still parse.
+    assert parse_capture_label("tilt_r75")["roll_target_deg"] == 75.0
+    assert parse_capture_label("pinch_open")["tags"] == ["open"]
+    print(f"label grammar ok ({len(V2_PROTOCOL_LABELS)} protocol labels, none read as a distance)")
+
+
+def _rot_xyz(rx: float, ry: float, rz: float) -> np.ndarray:
+    return _rot_z(rz) @ _rot_y(ry) @ _rot_x(rx)
+
+
+def _render_board_view(K: np.ndarray, R: np.ndarray, t: np.ndarray, cols: int, rows: int,
+                       square_mm: float, size: tuple[int, int], ss: int = 4, ppm: int = 8) -> np.ndarray:
+    """Renders the checkerboard (camera_calib.board_image) seen by a pinhole
+    camera K with board pose (R, t), object origin at the first inner corner,
+    in mm. Supersampled ss x ss and box-filtered down (INTER_AREA)."""
+    import cv2
+    from perception.camera_calib import board_image
+    sq_px = int(round(square_mm * ppm))
+    margin = int(round(1.5 * sq_px))
+    tex = board_image(cols, rows, sq_px, margin)
+    # Texture pixel centre (u, v) -> board (X, Y) mm.
+    off = (0.5 - margin - sq_px) / ppm
+    A = np.array([[1.0 / ppm, 0.0, off], [0.0, 1.0 / ppm, off], [0.0, 0.0, 1.0]])
+    # Camera at ss x resolution; pixel centres of the box filter map x_big = ss x + (ss - 1) / 2.
+    Ks = np.array([[ss * K[0, 0], 0.0, ss * K[0, 2] + (ss - 1) / 2.0],
+                   [0.0, ss * K[1, 1], ss * K[1, 2] + (ss - 1) / 2.0], [0.0, 0.0, 1.0]])
+    H = Ks @ np.column_stack([R[:, 0], R[:, 1], t]) @ A
+    big = cv2.warpPerspective(tex, H, (size[0] * ss, size[1] * ss), flags=cv2.INTER_LINEAR,
+                              borderMode=cv2.BORDER_CONSTANT, borderValue=128)
+    return cv2.resize(big, size, interpolation=cv2.INTER_AREA)
+
+
+def test_camera_calib_synthetic() -> None:
+    import cv2
+    from perception.camera_calib import calibrate_from_images, format_result, write_palm_json
+    K = np.array([[600.0, 0.0, 315.0], [0.0, 605.0, 245.0], [0.0, 0.0, 1.0]])
+    size = (640, 480)
+    cols, rows, sq = 9, 6, 22.0
+    centre = np.array([(cols - 1) / 2 * sq, (rows - 1) / 2 * sq, 0.0])
+    outer = np.array([[-sq, -sq, 0], [cols * sq, -sq, 0], [-sq, rows * sq, 0], [cols * sq, rows * sq, 0]], float)
+    rng = np.random.default_rng(20261211)
+    poses = []
+    while len(poses) < 15:
+        R = _rot_xyz(rng.uniform(-35, 35), rng.uniform(-35, 35), rng.uniform(-15, 15))
+        c = np.array([rng.uniform(-80, 80), rng.uniform(-60, 60), rng.uniform(400, 700)])
+        t = c - R @ centre
+        uvw = (K @ ((R @ outer.T).T + t).T).T
+        uv = uvw[:, :2] / uvw[:, 2:]
+        if uv[:, 0].min() > 5 and uv[:, 0].max() < size[0] - 5 and uv[:, 1].min() > 5 and uv[:, 1].max() < size[1] - 5:
+            poses.append((R, t))
+    with tempfile.TemporaryDirectory(prefix="camera_calib_test_") as tmp:
+        d = Path(tmp)
+        for i, (R, t) in enumerate(poses):
+            img = _render_board_view(K, R, t, cols, rows, sq, size).astype(float)
+            img = np.clip(img + rng.normal(0.0, 2.0, img.shape), 0, 255).astype(np.uint8)
+            cv2.imwrite(str(d / f"view_{i:02d}.png"), img)
+        res, used, rejected = calibrate_from_images(sorted(d.glob("*.png")), cols, rows, sq)
+        palm = write_palm_json([96.0, 95.0, 97.0], [80.0, 81.0], d, note="test")
+        pdata = json.loads(palm.read_text(encoding="utf-8"))
+    assert len(used) == 15 and not rejected, (used, rejected)
+    errs = {
+        "fx": (res["fx_px"] - K[0, 0]) / K[0, 0],
+        "fy": (res["fy_px"] - K[1, 1]) / K[1, 1],
+        "cx": (res["cx_px"] - K[0, 2]) / K[0, 2],
+        "cy": (res["cy_px"] - K[1, 2]) / K[1, 2],
+    }
+    for name, e in errs.items():
+        assert abs(e) < 0.02, (name, e, res)
+    assert res["rms_reprojection_error_px"] < 0.5, res["rms_reprojection_error_px"]
+    assert res["resolution"] == [640, 480] and res["n_views"] == 15
+    assert abs(pdata["palm_length_mm"] - 96.0) < 1e-12 and abs(pdata["palm_width_mm"] - 80.5) < 1e-12
+    print(format_result(res))
+    print("camera_calib synthetic ok: relative errors " +
+          ", ".join(f"{k} {100 * v:+.2f}%" for k, v in errs.items()) + "; palm JSON ok")
+
+
 def main() -> int:
     test_immutable_extraction()
     test_2d_metrics()
@@ -426,6 +705,11 @@ def main() -> int:
     test_depth_fit_synthetic()
     test_wrist_within_vs_between()
     test_depth_angles_within_vs_between()
+    test_schema2_landmark_roundtrip()
+    test_old_and_new_csvs_load()
+    test_depth_fit_existing_captures()
+    test_label_grammar()
+    test_camera_calib_synthetic()
     print("ALL HAND PROBE OFFLINE TESTS PASSED")
     return 0
 

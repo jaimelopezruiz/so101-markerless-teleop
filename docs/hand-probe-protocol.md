@@ -1,5 +1,7 @@
 # Hand-Landmark Probe and Depth Measurement Protocol
 
+For the D8.8 measurement session (all landmarks, checkerboard calibration, palm ruler, measured tilts, pinch transitions, moving captures), follow `docs/hand-probe-protocol-v2.md`; it builds on this file. Since 2026-12-11 the probe writes probe schema 2 (the columns below plus all 21 image and world landmarks, appended), and `--record-duration` sets the `r` window separately from `--duration`.
+
 Purpose: collect empirical measurements from your own webcam and your own hand before deciding the depth estimator, gesture mapping, filter tuning, and resolution for hand-tracking teleoperation. Nothing in this tooling drives the robot or commits to a mapping.
 
 ## 1. Prerequisites (Windows)

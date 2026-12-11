@@ -11,9 +11,22 @@ Run from the repo root:
 Keys in the OpenCV window:
     l   save the last `--duration` seconds (default 1.0 s) from the rolling
         buffer, then prompt in the terminal for a label
-    r   record the NEXT `--duration` seconds live while holding steady, then
-        prompt in the terminal for a label
+    r   record the NEXT `--record-duration` seconds live (default: `--duration`),
+        then prompt in the terminal for a label
     q   quit
+
+Probe schema 2 (2026-12-11, D8.8 measurement 1): every row also carries all
+21 image landmarks and all 21 world landmarks, a wall-clock timestamp, the
+session tag, camera index and focus readback, the hand's index in the frame
+and the number of hands. The 22 schema 1 columns come first, unchanged, so
+older readers (perception/hand_depth_fit.py, experiments/t7_analysis/probe_io.py)
+read schema 2 files as before. See CSV_COLUMNS below and
+docs/hand-probe-protocol-v2.md for the capture runbook and label grammar.
+
+Options added with schema 2: --session TAG (written to every row),
+--record-duration S (length of an [r] recording; default --duration),
+--backend, --autofocus-off, --focus, --settings (focus requests shared with
+perception/camera_calib.py; nothing is changed unless asked).
 """
 from __future__ import annotations
 
@@ -36,8 +49,12 @@ INDEX_MCP = 5
 INDEX_TIP = 8
 MIDDLE_MCP = 9
 PINKY_MCP = 17
+NUM_LANDMARKS = 21
+PROBE_SCHEMA = 2
 
-CSV_COLUMNS = [
+# Columns written before 2026-12-11 (probe schema 1). They stay first and in
+# this order in schema 2 files.
+LEGACY_CSV_COLUMNS = [
     "timestamp_s",
     "frame_idx",
     "label",
@@ -61,6 +78,43 @@ CSV_COLUMNS = [
     "world_mid_mcp_y",
     "world_mid_mcp_z",
 ]
+
+# Schema 2 appends, per row (one row per detected hand per frame):
+#   wall_time_unix_s   time.time() read right after cap.read() returned, the
+#                      same instant as timestamp_s (perf_counter seconds since
+#                      the probe started); for syncing with other logs
+#   session            free text from --session ("" if not given)
+#   camera_index       OpenCV camera index the probe opened
+#   cam_autofocus_get, cam_focus_get
+#                      VideoCapture.get readback of CAP_PROP_AUTOFOCUS and
+#                      CAP_PROP_FOCUS at start-up (0 can mean "not supported")
+#   hand_idx, n_hands  this hand's index in the frame, hands detected in it
+#   probe_schema       2. Files without this column are schema 1. All schema 2
+#                      files use the fixed roll convention (2026-12-07 fix).
+#   img{i}_x_px, img{i}_y_px, img{i}_z_rel  (i = 00..20, MediaPipe landmark index)
+#                      image landmarks: x, y in pixels of the row's width x
+#                      height; z as MediaPipe reports it (relative to the
+#                      wrist, not metric; see perception/hand_detector.py)
+#   world{i}_x_m, world{i}_y_m, world{i}_z_m
+#                      world landmarks in metres (MediaPipe hand_world_landmarks;
+#                      axes as in palm_frame_angles_deg)
+# The handedness score is the existing `score` column (top handedness category
+# score, HandDetector.extract_hands). `width` and `height` are the capture
+# resolution of each frame. Frames with no hand detected write no row: gaps in
+# frame_idx are tracking dropouts.
+META_CSV_COLUMNS = [
+    "wall_time_unix_s",
+    "session",
+    "camera_index",
+    "cam_autofocus_get",
+    "cam_focus_get",
+    "hand_idx",
+    "n_hands",
+    "probe_schema",
+]
+IMAGE_LANDMARK_COLUMNS = [f"img{i:02d}_{a}" for i in range(NUM_LANDMARKS) for a in ("x_px", "y_px", "z_rel")]
+WORLD_LANDMARK_COLUMNS = [f"world{i:02d}_{a}_m" for i in range(NUM_LANDMARKS) for a in ("x", "y", "z")]
+CSV_COLUMNS = LEGACY_CSV_COLUMNS + META_CSV_COLUMNS + IMAGE_LANDMARK_COLUMNS + WORLD_LANDMARK_COLUMNS
 
 
 # ---------------------------------------------------------------------------
@@ -217,6 +271,118 @@ def measure_hand(hand, width: int, height: int) -> dict[str, float | str]:
     }
 
 
+def landmark_columns(hand, width: int, height: int) -> dict[str, float]:
+    """All 21 image landmarks (x, y in px, z as reported) and all 21 world
+    landmarks (metres) of one ``HandDetection``, keyed by schema 2 column names."""
+    img = hand.image_landmarks
+    wld = hand.world_landmarks
+    if len(img) != NUM_LANDMARKS or len(wld) != NUM_LANDMARKS:
+        raise ValueError(f"expected {NUM_LANDMARKS} image and world landmarks, got {len(img)} and {len(wld)}")
+    out: dict[str, float] = {}
+    for i in range(NUM_LANDMARKS):
+        out[f"img{i:02d}_x_px"] = float(img[i].x) * width
+        out[f"img{i:02d}_y_px"] = float(img[i].y) * height
+        out[f"img{i:02d}_z_rel"] = float(img[i].z)
+    for i in range(NUM_LANDMARKS):
+        out[f"world{i:02d}_x_m"] = float(wld[i].x)
+        out[f"world{i:02d}_y_m"] = float(wld[i].y)
+        out[f"world{i:02d}_z_m"] = float(wld[i].z)
+    return out
+
+
+def landmarks_from_row(row: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Reads one schema 2 CSV row (csv.DictReader dict) back into
+    ``(image (21, 3) [x_px, y_px, z_rel], world (21, 3) [m])``."""
+    img = np.array([[float(row[f"img{i:02d}_{a}"]) for a in ("x_px", "y_px", "z_rel")]
+                    for i in range(NUM_LANDMARKS)], dtype=float)
+    wld = np.array([[float(row[f"world{i:02d}_{a}_m"]) for a in ("x", "y", "z")]
+                    for i in range(NUM_LANDMARKS)], dtype=float)
+    return img, wld
+
+
+def make_row(hand, width: int, height: int, *, timestamp_s: float, frame_idx: int,
+             wall_time_unix_s: float, session: str = "", camera_index: int = -1,
+             hand_idx: int = 0, n_hands: int = 1, cam_meta: dict | None = None) -> dict:
+    """One schema 2 CSV row for one detected hand (label filled in at save time)."""
+    cam_meta = cam_meta or {}
+    return {
+        "timestamp_s": round(timestamp_s, 6),
+        "frame_idx": frame_idx,
+        "label": "",
+        "width": width,
+        "height": height,
+        **measure_hand(hand, width, height),
+        "wall_time_unix_s": round(wall_time_unix_s, 6),
+        "session": session,
+        "camera_index": camera_index,
+        "cam_autofocus_get": cam_meta.get("autofocus_get", ""),
+        "cam_focus_get": cam_meta.get("focus_get", ""),
+        "hand_idx": hand_idx,
+        "n_hands": n_hands,
+        "probe_schema": PROBE_SCHEMA,
+        **landmark_columns(hand, width, height),
+    }
+
+
+# Capture label grammar (docs/hand-probe-protocol-v2.md section 9). A label that
+# is only a number (optionally "cm") is a flat distance capture, the one form
+# hand_depth_fit.py and probe_io.py treat as a distance; every other label
+# starts with a word. Tokens after the first are separated by "_".
+_DIST_LABEL = re.compile(r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(cm)?\s*$", re.IGNORECASE)
+_NUM = r"(-?[0-9]+(?:\.[0-9]+)?)"
+_LABEL_TOKENS = [
+    ("rep", re.compile(r"rep([0-9]+)")),
+    ("pitch_meas_deg", re.compile(r"measp" + _NUM)),
+    ("roll_meas_deg", re.compile(r"measr" + _NUM)),
+    ("across_meas_deg", re.compile(r"measx" + _NUM)),
+    ("meas_deg", re.compile(r"meas" + _NUM)),
+    ("from_cm", re.compile(r"from" + _NUM)),
+    ("to_cm", re.compile(r"to" + _NUM)),
+    ("gap_mm", re.compile(r"gap" + _NUM)),
+    ("distance_cm", re.compile(r"d" + _NUM)),
+    ("pitch_target_deg", re.compile(r"p" + _NUM)),
+    ("roll_target_deg", re.compile(r"r" + _NUM)),
+]
+_SPEEDS = ("slow", "med", "fast")
+
+
+def parse_capture_label(label: str) -> dict:
+    """Parses a capture label into its fields. Unknown tokens go to ``tags``.
+
+    Examples: ``"50"`` -> kind distance, distance_cm 50; ``"tilt_p30_meas31_d50"``
+    -> kind tilt, pitch_target_deg 30, pitch_meas_deg 31, distance_cm 50;
+    ``"pinch_trans_fast_d30"`` -> kind pinch, tags [trans], speed fast.
+    A bare ``meas`` value is attached to the one targeted axis (p or r); with
+    both targets present use ``measp`` and ``measr``.
+    """
+    s = str(label).strip()
+    m = _DIST_LABEL.match(s)
+    if m:
+        return {"label": s, "kind": "distance", "distance_cm": float(m.group(1)), "tags": []}
+    tokens = [t for t in s.split("_") if t]
+    out: dict = {"label": s, "kind": tokens[0].lower() if tokens else "", "tags": []}
+    for tok in tokens[1:]:
+        t = tok.lower()
+        if t in _SPEEDS:
+            out["speed"] = t
+            continue
+        for key, pat in _LABEL_TOKENS:
+            mm = pat.fullmatch(t)
+            if mm:
+                out[key] = int(mm.group(1)) if key == "rep" else float(mm.group(1))
+                break
+        else:
+            out["tags"].append(t)
+    if "meas_deg" in out:
+        has_p = "pitch_target_deg" in out
+        has_r = "roll_target_deg" in out
+        if has_p and not has_r:
+            out.setdefault("pitch_meas_deg", out["meas_deg"])
+        elif has_r and not has_p:
+            out.setdefault("roll_meas_deg", out["meas_deg"])
+    return out
+
+
 def _safe_filename_part(label: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", label.strip()).strip("_")
     return cleaned or "unlabelled"
@@ -242,12 +408,14 @@ def write_capture_csv(out_dir: Path, label: str, rows: list[dict]) -> Path:
 # ---------------------------------------------------------------------------
 
 def _draw_overlay(bgr: np.ndarray, fps: float, measurements: list[dict],
-                  status_text: str, duration_s: float) -> np.ndarray:
+                  status_text: str, duration_s: float,
+                  record_duration_s: float | None = None) -> np.ndarray:
     import cv2
 
     h, w = bgr.shape[:2]
+    rec_s = duration_s if record_duration_s is None else record_duration_s
     lines = [
-        (f"FPS {fps:4.1f} | {w}x{h} | [l] log last {duration_s:g}s  [r] record next {duration_s:g}s  [q] quit",
+        (f"FPS {fps:4.1f} | {w}x{h} | [l] log last {duration_s:g}s  [r] record next {rec_s:g}s  [q] quit",
          (255, 255, 255)),
     ]
     if status_text:
@@ -307,18 +475,26 @@ def run_probe(
     height: int | None = None,
     num_hands: int = 2,
     model_path: Path | None = None,
+    *,
+    session: str = "",
+    record_duration_s: float | None = None,
+    backend: str = "any",
+    autofocus_off: bool = False,
+    focus: float | None = None,
+    settings_dialog: bool = False,
 ) -> None:
     import cv2
+    from perception.camera_calib import apply_focus_controls, open_camera
     from perception.hand_detector import HandDetector, MODEL_PATH, draw_hand_landmarks_on_image
 
     window = "Hand Landmark Probe"
-    cap = cv2.VideoCapture(camera_index)
-    if not cap.isOpened():
-        raise RuntimeError(f"Could not open webcam (camera index {camera_index}).")
-    if width is not None:
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
-    if height is not None:
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+    rec_duration_s = duration_s if record_duration_s is None else float(record_duration_s)
+    cap = open_camera(camera_index, width, height, backend)
+    cam_meta = apply_focus_controls(cap, autofocus_off, focus, settings_dialog)
+    print(f"Camera {camera_index} ({backend}): get width x height = "
+          f"{int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x{int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))}; "
+          f"focus controls: {cam_meta}; session {session!r}; [l] {duration_s:g} s, [r] {rec_duration_s:g} s; "
+          f"writing to {out_dir}")
 
     detector = HandDetector(
         mode="video",
@@ -347,6 +523,7 @@ def run_probe(
                 raise RuntimeError("Failed to read frame from webcam (disconnected?).")
 
             now = time.perf_counter()
+            wall = time.time()
             elapsed = now - t_start
             ts_ms = int(elapsed * 1000)
             if ts_ms <= last_ts_ms:
@@ -361,11 +538,12 @@ def run_probe(
             annotated = draw_hand_landmarks_on_image(rgb, result)
 
             measurements: list[dict] = []
-            for hand in hands:
-                m = measure_hand(hand, w, h)
-                measurements.append(m)
-                row = {"timestamp_s": round(elapsed, 6), "frame_idx": frame_idx,
-                       "label": "", "width": w, "height": h, **m}
+            for hand_idx, hand in enumerate(hands):
+                row = make_row(hand, w, h, timestamp_s=elapsed, frame_idx=frame_idx,
+                               wall_time_unix_s=wall, session=session,
+                               camera_index=camera_index, hand_idx=hand_idx,
+                               n_hands=len(hands), cam_meta=cam_meta)
+                measurements.append(row)
                 ring.append(row)
                 if rec_active:
                     rec_rows.append(row)
@@ -387,7 +565,7 @@ def run_probe(
                 status_text = f"RECORDING ({rem:.2f}s left, {len(rec_rows)} samples)"
 
             bgr = cv2.cvtColor(annotated, cv2.COLOR_RGB2BGR)
-            _draw_overlay(bgr, fps, measurements, status_text, duration_s)
+            _draw_overlay(bgr, fps, measurements, status_text, duration_s, rec_duration_s)
             cv2.imshow(window, bgr)
 
             if rec_active and now >= rec_end_t:
@@ -402,7 +580,7 @@ def run_probe(
             elif key == ord("r") and not rec_active:
                 rec_active = True
                 rec_rows = []
-                rec_end_t = time.perf_counter() + duration_s
+                rec_end_t = time.perf_counter() + rec_duration_s
             elif key == ord("q") or cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
                 break
 
@@ -426,6 +604,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--height", type=int, default=None, help="optional capture height in px")
     ap.add_argument("--num-hands", type=int, default=2, help="max hands to track (default: 2)")
     ap.add_argument("--model", type=Path, default=None, help="override path to hand_landmarker.task")
+    ap.add_argument("--session", default="", help="session tag written to every row (e.g. 2026-12-12_v2)")
+    ap.add_argument("--record-duration", type=float, default=None,
+                    help="seconds recorded by [r] (default: --duration); e.g. 5 for pinch transitions")
+    ap.add_argument("--backend", choices=("any", "dshow", "msmf"), default="any",
+                    help="OpenCV capture backend (default any, as before)")
+    ap.add_argument("--autofocus-off", action="store_true", help="request CAP_PROP_AUTOFOCUS = 0")
+    ap.add_argument("--focus", type=float, default=None, help="request CAP_PROP_FOCUS = value")
+    ap.add_argument("--settings", action="store_true", help="open the driver dialog (DSHOW backend only)")
     args = ap.parse_args(argv)
     run_probe(
         camera_index=args.camera,
@@ -435,6 +621,12 @@ def main(argv: list[str] | None = None) -> int:
         height=args.height,
         num_hands=args.num_hands,
         model_path=args.model,
+        session=args.session,
+        record_duration_s=args.record_duration,
+        backend=args.backend,
+        autofocus_off=args.autofocus_off,
+        focus=args.focus,
+        settings_dialog=args.settings,
     )
     return 0
 

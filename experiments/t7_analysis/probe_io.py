@@ -25,6 +25,18 @@ NUMERIC = [
 _DIST = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(?:cm)?\s*$", re.IGNORECASE)
 
 
+_STAMP = re.compile(r"_(\d{8})_\d{6}$")
+ROLL_FIX_DATE = 20261208   # roll-convention fix landed overnight 2026-12-07/08
+
+
+def _is_prefix_capture(path: Path) -> bool:
+    """True if the capture predates the roll fix, judged by the hand_probe
+    filename stamp (..._YYYYMMDD_HHMMSS.csv). Unknown names are treated as
+    post-fix (no shift)."""
+    m = _STAMP.search(Path(path).stem)
+    return bool(m) and int(m.group(1)) < ROLL_FIX_DATE
+
+
 def load_capture(path: Path) -> dict:
     """Returns {'path', 'label', 'distance_cm' (or None), 'handedness', and one
     numpy array per numeric column}. Rows not labelled Right are dropped."""
@@ -46,9 +58,15 @@ def load_capture(path: Path) -> dict:
     # in perception/hand_probe.py (across-palm sign was swapped per handedness;
     # agent-reports/2026-12-07-hand-probe-fixes.md). The fix maps every stored
     # value to roll + 180 deg, wrapped to (-180, 180]; pitch is unchanged. Use
-    # palm_roll_deg_corrected wherever roll matters.
-    r = np.mod(cap["palm_roll_deg"] + 180.0 + 180.0, 360.0) - 180.0
-    r[r == -180.0] = 180.0
+    # palm_roll_deg_corrected wherever roll matters. Only captures written
+    # before the fix (filename date stamp up to 20261207) need the shift; later
+    # captures (2026-12-11 onward, and any probe_schema 2 file) are already
+    # corrected and pass through unchanged.
+    if _is_prefix_capture(path):
+        r = np.mod(cap["palm_roll_deg"] + 180.0 + 180.0, 360.0) - 180.0
+        r[r == -180.0] = 180.0
+    else:
+        r = cap["palm_roll_deg"].copy()
     cap["palm_roll_deg_corrected"] = r
     # Hand-local 3D wrist -> middle-MCP vector from MediaPipe world landmarks
     # (metres; x right, y down, z away from camera per hand_probe.py's docstring).
