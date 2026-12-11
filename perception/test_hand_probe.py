@@ -13,11 +13,16 @@ Checks:
      - pure pitch tilts (+30 deg toward camera, -25 deg away)
      - pure roll twists (+45 deg, -60 deg, +90 deg edge-on, 180 deg back-of-hand)
      - combined yaw + pitch + roll rotation (zero cross-talk)
+     - anatomy checks with hand-placed points (unflipped image): right palm facing
+       the camera has index MCP on image right -> roll 0; back of either hand
+       -> roll 180; fingers toward camera -> pitch +; roll sign per hand;
+       mirrored hand (x -> -x, label swapped) -> same pitch, negated roll
      - degenerate collinear landmarks -> (nan, nan)
   4. hand_depth_fit.py on a synthetic CSV generated from a known inverse law
      Z = k_true / palm_len_px plus realistic pixel and angle noise:
      - recovers k_true within tight tolerance
      - reports accurate per-distance mean, std, wrist jitter, and angle jitter
+     - separates within-capture wrist jitter from between-capture re-placement
      - skips non-distance labels cleanly and writes non-empty plots + summaries
 """
 from __future__ import annotations
@@ -78,9 +83,10 @@ def _make_world_hand(
     in the camera-facing frame (X_c=+x, Y_c=-y, Z_c=-z)."""
     # Canonical upright palm facing camera in camera-facing coords (metres):
     #   wrist at (0, -0.05, 0), middle MCP at (0, +0.04, 0)  -> u_up = (0, 1, 0)
-    #   Right hand facing camera: index on viewer's left (-X_c), pinky on viewer's right (+X_c)
-    #   Left hand facing camera:  index on viewer's right (+X_c), pinky on viewer's left (-X_c)
-    sign_x = -1.0 if handedness == "Right" else 1.0
+    #   Unflipped image, palm facing camera, fingers up:
+    #   Right hand: thumb and index on image right (+X_c), pinky on image left (-X_c)
+    #   Left hand:  index on image left (-X_c), pinky on image right (+X_c)
+    sign_x = 1.0 if handedness == "Right" else -1.0
     pts_cam = np.zeros((NUM_HAND_LANDMARKS, 3), dtype=float)
     pts_cam[WRIST] = [0.0, -0.05, 0.0]
     pts_cam[MIDDLE_MCP] = [0.0, 0.04, 0.0]
@@ -165,6 +171,76 @@ def test_palm_angles() -> None:
     print(f"palm-angle unit tests ok ({len(cases) + 2} cases)")
 
 
+def _world_from_cam(pts: dict) -> list:
+    """21 MediaPipe-world landmarks from a {index: (X_c, Y_c, Z_c)} dict in the
+    camera-facing frame (X_c image right, Y_c image up, Z_c toward camera)."""
+    lms = [SimpleNamespace(x=0.0, y=0.0, z=0.0) for _ in range(NUM_HAND_LANDMARKS)]
+    for idx, (xc, yc, zc) in pts.items():
+        lms[idx] = SimpleNamespace(x=float(xc), y=float(-yc), z=float(-zc))
+    return lms
+
+
+def test_palm_angles_anatomy() -> None:
+    """Hand-placed landmark sets written from hand anatomy, not from the
+    rotation fixture, so a wrong across-palm sign in both code and fixture
+    cannot pass unnoticed (the 2026-12-07 roll bug)."""
+    # Right palm facing the camera, fingers up, unflipped image (the pose
+    # Jaime held for the distance captures): thumb/index on image right.
+    right_palm = {WRIST: (0.0, -0.05, 0.0), MIDDLE_MCP: (0.0, 0.04, 0.0),
+                  INDEX_MCP: (0.035, 0.035, 0.0), PINKY_MCP: (-0.040, 0.025, 0.0)}
+    # Back of the right hand toward the camera (180 deg forearm twist): index
+    # on image left, pinky on image right.
+    right_back = {WRIST: (0.0, -0.05, 0.0), MIDDLE_MCP: (0.0, 0.04, 0.0),
+                  INDEX_MCP: (-0.035, 0.035, 0.0), PINKY_MCP: (0.040, 0.025, 0.0)}
+
+    def mirror(pts: dict) -> dict:
+        return {k: (-x, y, z) for k, (x, y, z) in pts.items()}
+
+    left_palm = mirror(right_palm)   # left palm facing camera: index on image left
+    left_back = mirror(right_back)
+
+    for name, pts, hand in [("right palm", right_palm, "Right"), ("left palm", left_palm, "Left")]:
+        r, p = palm_frame_angles_deg(_world_from_cam(pts), handedness=hand)
+        assert abs(r) < 1e-9 and abs(p) < 1e-9, f"{name} facing camera: roll {r}, pitch {p}"
+    for name, pts, hand in [("right back", right_back, "Right"), ("left back", left_back, "Left")]:
+        r, p = palm_frame_angles_deg(_world_from_cam(pts), handedness=hand)
+        assert abs(abs(r) - 180.0) < 1e-9 and abs(p) < 1e-9, f"{name} facing camera: roll {r}, pitch {p}"
+
+    # Fingers tilted 30 deg toward the camera (middle MCP closer than wrist).
+    t = math.radians(30.0)
+    tilt = dict(right_palm)
+    tilt[MIDDLE_MCP] = (0.0, -0.05 + 0.09 * math.cos(t), 0.09 * math.sin(t))
+    tilt[INDEX_MCP] = (0.035, -0.05 + 0.085 * math.cos(t), 0.085 * math.sin(t))
+    tilt[PINKY_MCP] = (-0.040, -0.05 + 0.075 * math.cos(t), 0.075 * math.sin(t))
+    for name, pts, hand in [("right tilt", tilt, "Right"), ("left tilt", mirror(tilt), "Left")]:
+        r, p = palm_frame_angles_deg(_world_from_cam(pts), handedness=hand)
+        assert abs(p - 30.0) < 1e-9 and abs(r) < 1e-9, f"{name}: roll {r}, pitch {p}"
+
+    # Forearm twist of 40 deg about the finger axis. Right hand with the thumb
+    # side turned away from the camera: the palm normal swings to image right,
+    # which is +roll for either hand by the documented R_y(roll) convention.
+    a = math.radians(40.0)
+    def twist(x: float) -> tuple[float, float]:
+        return x * math.cos(a), -x * math.sin(a)
+    tw = dict(right_palm)
+    xi, zi = twist(0.035)
+    xp, zp = twist(-0.040)
+    tw[INDEX_MCP] = (xi, 0.035, zi)      # thumb side: farther from camera (zi < 0)
+    tw[PINKY_MCP] = (xp, 0.025, zp)      # pinky side: closer to camera (zp > 0)
+    assert zi < 0.0 < zp
+    r, p = palm_frame_angles_deg(_world_from_cam(tw), handedness="Right")
+    assert abs(r - 40.0) < 1e-9 and abs(p) < 1e-9, f"right twist: roll {r}, pitch {p}"
+    # Mirrored (left hand, thumb side turned away): same pitch, roll negated,
+    # because the documented roll sign is tied to image right, not to anatomy.
+    r_m, p_m = palm_frame_angles_deg(_world_from_cam(mirror(tw)), handedness="Left")
+    assert abs(r_m + 40.0) < 1e-9 and abs(p_m) < 1e-9, f"left twist: roll {r_m}, pitch {p_m}"
+
+    # Labelling the right palm as "Left" reads it as the back of a left hand.
+    r_wrong, _ = palm_frame_angles_deg(_world_from_cam(right_palm), handedness="Left")
+    assert abs(abs(r_wrong) - 180.0) < 1e-9, r_wrong
+    print("palm-angle anatomy checks ok (palm/back per hand, pitch tilt, twist sign, mirror, wrong label)")
+
+
 def test_depth_fit_synthetic() -> None:
     assert parse_distance_cm("50") == 50.0
     assert parse_distance_cm("75 cm") == 75.0
@@ -223,9 +299,13 @@ def test_depth_fit_synthetic() -> None:
         assert len(summary["per_distance"]) == len(distances)
         assert summary["overall_rmse_cm"] < 1.5, summary["overall_rmse_cm"]
 
-        # Verify expected noise scale: wrist 2D RMS ~ hypot(1.2, 1.5) = 1.92 px,
+        # Verify expected noise scale: wrist 2D jitter ~ hypot(1.2, 1.5) = 1.92 px
+        # (one capture per distance, so within-capture jitter and pooled spread agree),
         # roll std ~ 1.8 deg, pitch std ~ 1.4 deg.
-        w_rms = np.mean([r["wrist_2d_rms_px"] for r in summary["per_distance"]])
+        w_rms = np.mean([r["wrist_2d_within_capture_jitter_px"] for r in summary["per_distance"]])
+        w_spread = np.mean([r["wrist_2d_between_capture_spread_px"] for r in summary["per_distance"]])
+        assert all(r["n_captures"] == 1 for r in summary["per_distance"])
+        assert abs(w_rms - w_spread) < 1e-9, (w_rms, w_spread)
         r_std = np.mean([r["roll_std_deg"] for r in summary["per_distance"]])
         p_std = np.mean([r["pitch_std_deg"] for r in summary["per_distance"]])
         assert 1.3 < w_rms < 2.6, w_rms
@@ -239,15 +319,52 @@ def test_depth_fit_synthetic() -> None:
         print(
             f"synthetic depth fit ok: k_true={k_true:.1f}, k_fit={summary['k_px_cm']:.2f} "
             f"(err {k_err_pct:.2f}%), RMSE={summary['overall_rmse_cm']:.2f} cm, "
-            f"wrist_rms={w_rms:.2f} px, roll_std={r_std:.2f} deg, pitch_std={p_std:.2f} deg"
+            f"wrist_within={w_rms:.2f} px, roll_std={r_std:.2f} deg, pitch_std={p_std:.2f} deg"
         )
+
+
+def test_wrist_within_vs_between() -> None:
+    """Three captures at one distance with the hand re-placed between them:
+    within-capture jitter must stay at the per-frame noise while the pooled
+    between-capture spread picks up the re-placement offsets."""
+    rng = np.random.default_rng(20261207)
+    sx, sy = 1.2, 1.5
+    offsets = [(0.0, 0.0), (30.0, 0.0), (0.0, 30.0)]
+    with tempfile.TemporaryDirectory(prefix="hand_probe_jitter_") as tmp:
+        cap_dir = Path(tmp) / "captures"
+        # Labels differ only in spelling so the file names do not collide within one second.
+        for label, (ox, oy) in zip(["50", "50cm", "50 cm"], offsets):
+            rows = []
+            for i in range(60):
+                rows.append({
+                    "timestamp_s": i / 30.0, "frame_idx": i, "label": label,
+                    "width": 640, "height": 480, "handedness": "Right", "score": 0.98,
+                    "wrist_x_px": 320.0 + ox + float(rng.normal(0.0, sx)),
+                    "wrist_y_px": 260.0 + oy + float(rng.normal(0.0, sy)),
+                    "wrist_z_rel": 0.0, "palm_len_px": 96.0, "palm_wid_px": 80.0,
+                    "pinch_px": 40.0, "pinch_norm": 0.45,
+                    "palm_roll_deg": 0.0, "palm_pitch_deg": 0.0,
+                    "world_wrist_x": 0.0, "world_wrist_y": 0.05, "world_wrist_z": 0.0,
+                    "world_mid_mcp_x": 0.0, "world_mid_mcp_y": -0.04, "world_mid_mcp_z": 0.0,
+                })
+            write_capture_csv(cap_dir, label, rows)
+        summary = run_fit([cap_dir], out_dir=Path(tmp) / "out", plots=False)
+        (r,) = summary["per_distance"]
+        assert r["n_captures"] == 3 and r["n_frames"] == 180, r
+        within = r["wrist_2d_within_capture_jitter_px"]
+        between = r["wrist_2d_between_capture_spread_px"]
+        assert 1.3 < within < 2.6, within
+        assert between > 15.0, between
+        print(f"wrist within/between ok: within={within:.2f} px, between={between:.2f} px")
 
 
 def main() -> int:
     test_immutable_extraction()
     test_2d_metrics()
     test_palm_angles()
+    test_palm_angles_anatomy()
     test_depth_fit_synthetic()
+    test_wrist_within_vs_between()
     print("ALL HAND PROBE OFFLINE TESTS PASSED")
     return 0
 

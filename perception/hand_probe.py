@@ -110,6 +110,10 @@ def palm_frame_angles_deg(world_landmarks, handedness: str = "Right") -> tuple[f
     Coordinate convention:
         MediaPipe ``hand_world_landmarks`` are metric (metres, hand-centred)
         with +x right in image, +y down in image, +z away from camera.
+        (The MediaPipe docs give units and origin but not the axis directions.
+        +y and +z were checked against the 2026-12-07 captures: middle MCP
+        above the wrist reads negative world y, and fingers tilted toward the
+        camera read negative world z. +x is assumed to follow the image x axis.)
         We first convert to a right-handed camera-facing reference frame:
             X_c = +x  (image right)
             Y_c = -y  (image up)
@@ -119,10 +123,12 @@ def palm_frame_angles_deg(world_landmarks, handedness: str = "Right") -> tuple[f
         1. ``u_up`` = unit(p9 - p0): wrist (0) toward middle MCP (9).
            Upright hand has ``u_up = (0, 1, 0)``.
         2. Raw across-palm vector:
-           - ``p17 - p5`` (index MCP -> pinky MCP) for a ``"Right"`` hand,
-           - ``p5 - p17`` (pinky MCP -> index MCP) for a ``"Left"`` hand,
+           - ``p5 - p17`` (pinky MCP -> index MCP) for a ``"Right"`` hand,
+           - ``p17 - p5`` (index MCP -> pinky MCP) for a ``"Left"`` hand,
            so that for EITHER hand held upright with palm facing the camera,
-           ``u_x`` points to image right ``(+1, 0, 0)``.
+           ``u_x`` points to image right ``(+1, 0, 0)``. On an unflipped image a
+           right palm facing the camera has the thumb and index on image right
+           and the pinky on image left; a left palm is the mirror of that.
            Gram-Schmidt orthogonalises ``u_x`` against ``u_up``.
         3. ``u_n = u_x x u_up``: palm normal pointing OUT of the palm.
            For an upright palm facing the camera, ``u_n = (0, 0, +1)`` and
@@ -135,7 +141,9 @@ def palm_frame_angles_deg(world_landmarks, handedness: str = "Right") -> tuple[f
           +deg = fingers tilted toward the camera;
           -deg = fingers tilted away from the camera.
         - ``roll_deg`` = atan2(-R[2, 0], R[2, 2]) in (-180, +180]:
-          forearm twist around the palm longitudinal axis ``u_up``.
+          forearm twist around the palm longitudinal axis ``u_up``
+          (right-handed about ``u_up``: +deg turns the palm normal toward
+          image right, for either hand).
           0 deg = palm flat facing camera;
           +-90 deg = palm edge-on to camera;
           +-180 deg = back of hand facing camera.
@@ -158,9 +166,10 @@ def palm_frame_angles_deg(world_landmarks, handedness: str = "Right") -> tuple[f
         return float("nan"), float("nan")
     u_up = v_up / n_up
 
-    # Choose across-palm direction so palm-facing-camera gives u_x = +X_c for both hands.
+    # Choose across-palm direction so palm-facing-camera gives u_x = +X_c for both hands:
+    # a right palm facing the camera has index MCP (5) on image right, pinky MCP (17) on image left.
     is_left = str(handedness).strip().lower().startswith("l")
-    v_across = (p5 - p17) if is_left else (p17 - p5)
+    v_across = (p17 - p5) if is_left else (p5 - p17)
     v_x = v_across - float(np.dot(v_across, u_up)) * u_up
     n_x = float(np.linalg.norm(v_x))
     if n_x < 1e-9:

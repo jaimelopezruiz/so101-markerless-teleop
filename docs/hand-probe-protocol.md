@@ -87,16 +87,16 @@ Optional flags:
 
 Outputs written to `docs/media/hand_probe/`:
 - `depth_fit.png`: apparent palm length vs measured distance with the fitted `Z = k / palm_len_px` curve, and estimated vs true distance with per-distance mean +/- std error bars.
-- `static_jitter.png`: per-distance depth std (cm), wrist 2D landmark jitter (px), and palm roll/pitch std (deg).
+- `static_jitter.png`: per-distance depth std (cm), wrist 2D position SD (px), and palm roll/pitch std (deg). The wrist panel shows two numbers: within-capture jitter (`wrist_2d_within_capture_jitter_px`, mean over captures of the per-capture 2D SD) and between-capture spread (`wrist_2d_between_capture_spread_px`, 2D SD of all frames pooled across the captures at that distance, dominated by re-placing the hand). Depth std and roll/pitch std are still pooled across the captures at each distance.
 - `depth_fit_summary.csv` and `depth_fit_summary.json`: all per-distance statistics and the fitted constant `k` (in px*cm).
 
 ## 5. Palm-frame roll and pitch definitions
 
-Computed in `perception/hand_probe.py::palm_frame_angles_deg` from MediaPipe `hand_world_landmarks` points 0 (wrist), 5 (index MCP), 9 (middle MCP), and 17 (pinky MCP), converted into a right-handed camera-facing frame (`X_c` right, `Y_c` up, `Z_c` toward camera):
+Computed in `perception/hand_probe.py::palm_frame_angles_deg` from MediaPipe `hand_world_landmarks` points 0 (wrist), 5 (index MCP), 9 (middle MCP), and 17 (pinky MCP), converted into a right-handed camera-facing frame (`X_c` right, `Y_c` up, `Z_c` toward camera). The code assumes world `+x` image right, `+y` image down, `+z` away from the camera; MediaPipe documents units and origin for world landmarks but not axis directions, so `+y` and `+z` were checked against the 2026-12-07 captures and `+x` is assumed to follow the image:
 
 - `u_up`: unit vector from wrist (0) to middle MCP (9).
-- `u_x`: across-palm axis (`17 - 5` for Right hand, `5 - 17` for Left hand, Gram-Schmidt orthogonalised against `u_up`), pointing to image right when the palm faces the camera upright.
+- `u_x`: across-palm axis (`5 - 17` for Right hand, `17 - 5` for Left hand, Gram-Schmidt orthogonalised against `u_up`), pointing to image right when the palm faces the camera upright. On an unflipped image a right palm facing the camera has thumb and index on image right and pinky on image left. (Corrected 2026-12-07: the signs were swapped, which made a right palm facing the camera read about -170 deg.)
 - `u_n = u_x x u_up`: palm normal pointing out of the palm toward the camera.
 - Intrinsic Z-X-Y Euler decomposition `R = R_z(yaw) @ R_x(pitch) @ R_y(roll)`:
   - **Pitch (deg):** tilt of the finger axis out of the image plane (`0` upright in plane, `+` fingers tilted toward camera, `-` away).
-  - **Roll (deg):** forearm twist around the finger axis (`0` palm flat facing camera, `+-90` edge-on, `+-180` back of hand facing camera).
+  - **Roll (deg):** forearm twist around the finger axis (`0` palm flat facing camera, `+-90` edge-on, `+-180` back of hand facing camera). Sign: right-handed about `u_up`, so `+` turns the palm normal toward image right for either hand (for a right hand, thumb side away from the camera; for a left hand, thumb side toward the camera).
