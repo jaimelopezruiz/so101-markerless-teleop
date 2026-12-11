@@ -23,6 +23,8 @@ Checks:
      - recovers k_true within tight tolerance
      - reports accurate per-distance mean, std, wrist jitter, and angle jitter
      - separates within-capture wrist jitter from between-capture re-placement
+     - separates within-capture depth, roll and pitch jitter from between-capture
+       re-placement offsets
      - skips non-distance labels cleanly and writes non-empty plots + summaries
 """
 from __future__ import annotations
@@ -300,14 +302,20 @@ def test_depth_fit_synthetic() -> None:
         assert summary["overall_rmse_cm"] < 1.5, summary["overall_rmse_cm"]
 
         # Verify expected noise scale: wrist 2D jitter ~ hypot(1.2, 1.5) = 1.92 px
-        # (one capture per distance, so within-capture jitter and pooled spread agree),
-        # roll std ~ 1.8 deg, pitch std ~ 1.4 deg.
+        # (one capture per distance, so within-capture jitter and pooled spread agree,
+        # for depth and angles too), roll std ~ 1.8 deg, pitch std ~ 1.4 deg.
         w_rms = np.mean([r["wrist_2d_within_capture_jitter_px"] for r in summary["per_distance"]])
         w_spread = np.mean([r["wrist_2d_between_capture_spread_px"] for r in summary["per_distance"]])
         assert all(r["n_captures"] == 1 for r in summary["per_distance"])
         assert abs(w_rms - w_spread) < 1e-9, (w_rms, w_spread)
-        r_std = np.mean([r["roll_std_deg"] for r in summary["per_distance"]])
-        p_std = np.mean([r["pitch_std_deg"] for r in summary["per_distance"]])
+        for r in summary["per_distance"]:
+            for q in ("z_est", "roll", "pitch"):
+                unit = "cm" if q == "z_est" else "deg"
+                wi = r[f"{q}_within_capture_jitter_{unit}"]
+                bt = r[f"{q}_between_capture_spread_{unit}"]
+                assert abs(wi - bt) < 1e-9, (q, wi, bt)
+        r_std = np.mean([r["roll_between_capture_spread_deg"] for r in summary["per_distance"]])
+        p_std = np.mean([r["pitch_between_capture_spread_deg"] for r in summary["per_distance"]])
         assert 1.3 < w_rms < 2.6, w_rms
         assert 1.2 < r_std < 2.5, r_std
         assert 0.9 < p_std < 2.0, p_std
@@ -358,6 +366,58 @@ def test_wrist_within_vs_between() -> None:
         print(f"wrist within/between ok: within={within:.2f} px, between={between:.2f} px")
 
 
+def test_depth_angles_within_vs_between() -> None:
+    """Three captures at one distance, each with small per-frame noise in palm
+    length, roll and pitch, plus a different offset per capture (hand re-placed
+    and re-oriented): the within-capture columns must stay at the per-frame
+    noise while the pooled between-capture columns pick up the offsets."""
+    rng = np.random.default_rng(20261211)
+    s_len, s_roll, s_pitch = 0.8, 1.0, 1.5     # per-frame noise: px, deg, deg
+    # Per-capture offsets: palm length (px), roll (deg), pitch (deg).
+    offsets = [(0.0, 0.0, 0.0), (8.0, 10.0, 12.0), (-8.0, -10.0, -12.0)]
+    with tempfile.TemporaryDirectory(prefix="hand_probe_angles_") as tmp:
+        cap_dir = Path(tmp) / "captures"
+        for label, (o_len, o_roll, o_pitch) in zip(["50", "50cm", "50 cm"], offsets):
+            rows = []
+            for i in range(60):
+                plen = 96.0 + o_len + float(rng.normal(0.0, s_len))
+                rows.append({
+                    "timestamp_s": i / 30.0, "frame_idx": i, "label": label,
+                    "width": 640, "height": 480, "handedness": "Right", "score": 0.98,
+                    "wrist_x_px": 320.0, "wrist_y_px": 260.0,
+                    "wrist_z_rel": 0.0, "palm_len_px": plen, "palm_wid_px": 80.0,
+                    "pinch_px": 40.0, "pinch_norm": 0.45,
+                    "palm_roll_deg": 2.0 + o_roll + float(rng.normal(0.0, s_roll)),
+                    "palm_pitch_deg": -1.0 + o_pitch + float(rng.normal(0.0, s_pitch)),
+                    "world_wrist_x": 0.0, "world_wrist_y": 0.05, "world_wrist_z": 0.0,
+                    "world_mid_mcp_x": 0.0, "world_mid_mcp_y": -0.04, "world_mid_mcp_z": 0.0,
+                })
+            write_capture_csv(cap_dir, label, rows)
+        summary = run_fit([cap_dir], out_dir=Path(tmp) / "out", plots=False)
+        (r,) = summary["per_distance"]
+        assert r["n_captures"] == 3 and r["n_frames"] == 180, r
+        k = summary["k_px_cm"]
+        # Depth: Z = k / l, so per-frame SD ~ k / l^2 * s_len = 50 / 96 * 0.8 ~ 0.42 cm,
+        # while the +-8 px offsets move Z by about +-4 cm between captures.
+        z_noise = k / 96.0 ** 2 * s_len
+        z_within = r["z_est_within_capture_jitter_cm"]
+        z_between = r["z_est_between_capture_spread_cm"]
+        assert 0.7 * z_noise < z_within < 1.3 * z_noise, (z_within, z_noise)
+        assert z_between > 2.5, z_between
+        roll_within = r["roll_within_capture_jitter_deg"]
+        roll_between = r["roll_between_capture_spread_deg"]
+        pitch_within = r["pitch_within_capture_jitter_deg"]
+        pitch_between = r["pitch_between_capture_spread_deg"]
+        assert 0.7 * s_roll < roll_within < 1.3 * s_roll, roll_within
+        assert 0.7 * s_pitch < pitch_within < 1.3 * s_pitch, pitch_within
+        assert roll_between > 6.0, roll_between
+        assert pitch_between > 7.0, pitch_between
+        print(
+            f"depth/angle within/between ok: z {z_within:.2f}/{z_between:.2f} cm, "
+            f"roll {roll_within:.2f}/{roll_between:.2f} deg, pitch {pitch_within:.2f}/{pitch_between:.2f} deg"
+        )
+
+
 def main() -> int:
     test_immutable_extraction()
     test_2d_metrics()
@@ -365,6 +425,7 @@ def main() -> int:
     test_palm_angles_anatomy()
     test_depth_fit_synthetic()
     test_wrist_within_vs_between()
+    test_depth_angles_within_vs_between()
     print("ALL HAND PROBE OFFLINE TESTS PASSED")
     return 0
 

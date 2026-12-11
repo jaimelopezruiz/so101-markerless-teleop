@@ -19,6 +19,17 @@ Wrist columns per distance:
                                         jitter but is dominated by re-placing
                                         the hand between captures.
 
+The depth estimate and palm angles follow the same split per distance:
+    z_est_within_capture_jitter_cm      mean over captures of the per-capture SD
+    z_est_between_capture_spread_cm     SD of all frames pooled across captures
+    roll_within_capture_jitter_deg      mean over captures of the per-capture
+                                        circular SD
+    roll_between_capture_spread_deg     circular SD of all frames pooled
+    pitch_within_capture_jitter_deg     as roll
+    pitch_between_capture_spread_deg    as roll
+The pooled keys were called z_est_std_cm, roll_std_deg and pitch_std_deg
+before 2026-12-11; the values are computed the same way.
+
 Run from the repo root:
     python -m perception.hand_depth_fit docs/media/hand_probe/captures
     python -m perception.hand_depth_fit file1.csv file2.csv --out docs/media/hand_probe
@@ -180,13 +191,25 @@ def analyse_rows(rows: list[dict], metric: str = "palm_len_px") -> dict:
         wy_std = _safe_std(wy)
         w2d_spread = float(math.hypot(wx_std, wy_std)) if (math.isfinite(wx_std) and math.isfinite(wy_std)) else float("nan")
         # Per capture (source CSV), then averaged: within-capture static jitter.
+        # Captures with fewer than two finite frames give NaN and are left out.
         per_cap_jitter: list[float] = []
+        per_cap_z: list[float] = []
+        per_cap_roll: list[float] = []
+        per_cap_pitch: list[float] = []
         for src in sorted({r["source"] for r in sub}):
-            cx = _safe_std(np.array([r["wrist_x_px"] for r in sub if r["source"] == src], dtype=float))
-            cy = _safe_std(np.array([r["wrist_y_px"] for r in sub if r["source"] == src], dtype=float))
+            in_cap = np.array([r["source"] == src for r in sub], dtype=bool)
+            cx = _safe_std(wx[in_cap])
+            cy = _safe_std(wy[in_cap])
             if math.isfinite(cx) and math.isfinite(cy):
                 per_cap_jitter.append(math.hypot(cx, cy))
+            per_cap_z.append(_safe_std(z_est[in_cap]))
+            per_cap_roll.append(_circular_stats_deg(roll[in_cap])[1])
+            per_cap_pitch.append(_circular_stats_deg(pitch[in_cap])[1])
         w2d_within = float(np.mean(per_cap_jitter)) if per_cap_jitter else float("nan")
+        z_within = _safe_mean(np.array(per_cap_z, dtype=float))
+        roll_within = _safe_mean(np.array(per_cap_roll, dtype=float))
+        pitch_within = _safe_mean(np.array(per_cap_pitch, dtype=float))
+        # Pooled over every capture at this distance: between-capture spread.
         roll_mean, roll_std = _circular_stats_deg(roll)
         pitch_mean, pitch_std = _circular_stats_deg(pitch)
 
@@ -199,7 +222,8 @@ def analyse_rows(rows: list[dict], metric: str = "palm_len_px") -> dict:
             "palm_wid_mean_px": _safe_mean(pwid),
             "palm_wid_std_px": _safe_std(pwid),
             "z_est_mean_cm": z_mean,
-            "z_est_std_cm": z_std,
+            "z_est_between_capture_spread_cm": z_std,
+            "z_est_within_capture_jitter_cm": z_within,
             "z_bias_cm": z_mean - float(d_cm),
             "z_rmse_cm": z_rmse,
             "wrist_x_pooled_std_px": wx_std,
@@ -207,9 +231,11 @@ def analyse_rows(rows: list[dict], metric: str = "palm_len_px") -> dict:
             "wrist_2d_between_capture_spread_px": w2d_spread,
             "wrist_2d_within_capture_jitter_px": w2d_within,
             "roll_mean_deg": roll_mean,
-            "roll_std_deg": roll_std,
+            "roll_between_capture_spread_deg": roll_std,
+            "roll_within_capture_jitter_deg": roll_within,
             "pitch_mean_deg": pitch_mean,
-            "pitch_std_deg": pitch_std,
+            "pitch_between_capture_spread_deg": pitch_std,
+            "pitch_within_capture_jitter_deg": pitch_within,
             "pinch_norm_mean": _safe_mean(pinch),
             "pinch_norm_std": _safe_std(pinch),
         })
@@ -238,7 +264,7 @@ def plot_results(summary: dict, rows: list[dict], out_dir: Path) -> tuple[Path, 
 
     d_true = np.array([r["distance_cm"] for r in pd_rows], dtype=float)
     z_mean = np.array([r["z_est_mean_cm"] for r in pd_rows], dtype=float)
-    z_std = np.array([r["z_est_std_cm"] for r in pd_rows], dtype=float)
+    z_std = np.array([r["z_est_between_capture_spread_cm"] for r in pd_rows], dtype=float)
     s_mean = np.array([r["palm_len_mean_px" if metric == "palm_len_px" else "palm_wid_mean_px"] for r in pd_rows], dtype=float)
     s_std = np.array([r["palm_len_std_px" if metric == "palm_len_px" else "palm_wid_std_px"] for r in pd_rows], dtype=float)
 
@@ -277,11 +303,19 @@ def plot_results(summary: dict, rows: list[dict], out_dir: Path) -> tuple[Path, 
 
     # --- Figure 2: static jitter vs distance ---
     fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(11.5, 3.8), dpi=140)
-    ax1.plot(d_true, [r["z_est_std_cm"] for r in pd_rows], "o-", color="#009E73")
+    ax1.plot(d_true, [r["z_est_within_capture_jitter_cm"] for r in pd_rows], "o-", color="#009E73",
+             label="within-capture jitter (mean per-capture SD)")
+    ax1.plot(d_true, [r["z_est_between_capture_spread_cm"] for r in pd_rows], "o-", color="#0072B2",
+             label="between-capture spread (pooled SD)")
     ax1.set_xlabel("distance (cm)")
-    ax1.set_ylabel("depth std (cm)")
-    ax1.set_title("Depth estimate jitter", fontsize=10)
+    ax1.set_ylabel("depth estimate SD (cm)")
+    ax1.set_title("Depth: jitter vs re-placement", fontsize=10)
     ax1.grid(alpha=0.3)
+    z_vals = np.array([r["z_est_between_capture_spread_cm"] for r in pd_rows]
+                      + [r["z_est_within_capture_jitter_cm"] for r in pd_rows], dtype=float)
+    if np.any(np.isfinite(z_vals)):
+        ax1.set_ylim(0.0, 1.6 * float(np.nanmax(z_vals)))  # headroom so the legend clears the data
+    ax1.legend(frameon=False, fontsize=7, loc="upper left")
 
     ax2.plot(d_true, [r["wrist_2d_within_capture_jitter_px"] for r in pd_rows], "o-", color="#009E73",
              label="2D within-capture jitter (mean per-capture SD)")
@@ -298,13 +332,24 @@ def plot_results(summary: dict, rows: list[dict], out_dir: Path) -> tuple[Path, 
         ax2.set_ylim(0.0, 1.6 * float(np.nanmax(w_vals)))  # headroom so the legend clears the data
     ax2.legend(frameon=False, fontsize=7, loc="upper left")
 
-    ax3.plot(d_true, [r["roll_std_deg"] for r in pd_rows], "o-", color="#D55E00", label="roll std")
-    ax3.plot(d_true, [r["pitch_std_deg"] for r in pd_rows], "s-", color="#E69F00", label="pitch std")
+    ax3.plot(d_true, [r["roll_within_capture_jitter_deg"] for r in pd_rows], "o-", color="#D55E00",
+             label="roll within-capture jitter")
+    ax3.plot(d_true, [r["roll_between_capture_spread_deg"] for r in pd_rows], "o--", color="#D55E00",
+             label="roll between-capture spread")
+    ax3.plot(d_true, [r["pitch_within_capture_jitter_deg"] for r in pd_rows], "s-", color="#E69F00",
+             label="pitch within-capture jitter")
+    ax3.plot(d_true, [r["pitch_between_capture_spread_deg"] for r in pd_rows], "s--", color="#E69F00",
+             label="pitch between-capture spread")
     ax3.set_xlabel("distance (cm)")
-    ax3.set_ylabel("angle std (deg)")
-    ax3.set_title("Static palm angle jitter", fontsize=10)
+    ax3.set_ylabel("angle SD (deg)")
+    ax3.set_title("Palm angles: jitter vs re-placement", fontsize=10)
     ax3.grid(alpha=0.3)
-    ax3.legend(frameon=False, fontsize=8)
+    a_vals = np.array([r[key] for r in pd_rows for key in (
+        "roll_within_capture_jitter_deg", "roll_between_capture_spread_deg",
+        "pitch_within_capture_jitter_deg", "pitch_between_capture_spread_deg")], dtype=float)
+    if np.any(np.isfinite(a_vals)):
+        ax3.set_ylim(0.0, 1.6 * float(np.nanmax(a_vals)))  # headroom so the legend clears the data
+    ax3.legend(frameon=False, fontsize=7, loc="upper left")
 
     fig.tight_layout()
     jitter_path = out_dir / "static_jitter.png"
@@ -331,30 +376,39 @@ def format_report(summary: dict) -> str:
     def fmt(v: float, prec: int = 2) -> str:
         return "n/a" if not math.isfinite(v) else f"{v:.{prec}f}"
 
+    header = (
+        f"{'Z_true':>6} {'n':>4} | {'palmL(px)':>14} | {'Z_est(cm)':>14} {'bias':>7} {'z_within':>8} | "
+        f"{'wrist_within':>12} {'wrist_between':>13} | {'roll_within':>11} {'roll_between':>12} | "
+        f"{'pitch_within':>12} {'pitch_between':>13}"
+    )
     lines = [
         f"Inverse depth model: Z_cm = {summary['k_px_cm']:.2f} / {summary['metric']} "
         f"({summary['n_total_frames']} frames; overall RMSE {summary['overall_rmse_cm']:.2f} cm, "
         f"MAE {summary['overall_mae_cm']:.2f} cm)",
         f"Reference secondary constant ({summary['other_metric']}): k = {fmt(summary['k_other_px_cm'], 2)} px*cm",
         "",
-        f"{'Z_true':>6} {'n':>4} | {'palmL(px)':>14} | {'Z_est(cm)':>14} {'bias':>7} | "
-        f"{'wrist_within':>12} {'wrist_between':>13} | {'roll_std':>8} {'pitch_std':>9}",
-        "-" * 103,
+        header,
+        "-" * len(header),
     ]
     for r in summary["per_distance"]:
         pl = f"{fmt(r['palm_len_mean_px'], 1)}+/-{fmt(r['palm_len_std_px'], 1)}"
-        ze = f"{fmt(r['z_est_mean_cm'], 2)}+/-{fmt(r['z_est_std_cm'], 2)}"
+        ze = f"{fmt(r['z_est_mean_cm'], 2)}+/-{fmt(r['z_est_between_capture_spread_cm'], 2)}"
         lines.append(
-            f"{r['distance_cm']:6.1f} {r['n_frames']:4d} | {pl:>14} | {ze:>14} {r['z_bias_cm']:+7.2f} | "
+            f"{r['distance_cm']:6.1f} {r['n_frames']:4d} | {pl:>14} | {ze:>14} {r['z_bias_cm']:+7.2f} "
+            f"{fmt(r['z_est_within_capture_jitter_cm'], 2):>6}cm | "
             f"{fmt(r['wrist_2d_within_capture_jitter_px'], 2):>10}px "
             f"{fmt(r['wrist_2d_between_capture_spread_px'], 2):>11}px | "
-            f"{fmt(r['roll_std_deg'], 2):>6}deg {fmt(r['pitch_std_deg'], 2):>7}deg"
+            f"{fmt(r['roll_within_capture_jitter_deg'], 2):>8}deg "
+            f"{fmt(r['roll_between_capture_spread_deg'], 2):>9}deg | "
+            f"{fmt(r['pitch_within_capture_jitter_deg'], 2):>9}deg "
+            f"{fmt(r['pitch_between_capture_spread_deg'], 2):>10}deg"
         )
     lines += [
         "",
-        "wrist_within: mean over captures of the per-capture 2D SD (static jitter).",
-        "wrist_between: 2D SD of all frames pooled across captures at that distance",
-        "(dominated by re-placing the hand between captures, not jitter).",
+        "*_within: mean over captures of the per-capture SD (static jitter); z_within is",
+        "the depth estimate, wrist_within the 2D wrist SD, roll/pitch circular SDs.",
+        "*_between and the +/- in palmL and Z_est: SD of all frames pooled across",
+        "captures at that distance (includes re-placing the hand between captures).",
     ]
     return "\n".join(lines)
 
